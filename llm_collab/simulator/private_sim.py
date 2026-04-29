@@ -1,0 +1,141 @@
+"""Mode 2: Private chat simulation — LLM plays the selected character."""
+
+import database as db
+import llm_chat as app
+
+from .characters import OTHER_MEMBERS, CHARACTERS
+from .display import print_bubble
+from .simulation import simulate_single_response
+
+# Lazy import to avoid circular dependency
+_sync_session = None
+
+
+def _get_sync():
+    global _sync_session
+    if _sync_session is None:
+        from .main import sync_session as _ss
+        _sync_session = _ss
+    return _sync_session
+
+
+def run_private_simulation(project_name):
+    """1-on-1 private chat with LLM playing the selected character."""
+    advisor = db.get_user_by_name("导师")
+
+    print("\n选择私聊对象:")
+    for i, name in enumerate(OTHER_MEMBERS):
+        info = CHARACTERS[name]
+        print(f"  [{i+1}] {name} — {info['role']}")
+
+    choice = input("\n选择: ").strip()
+    try:
+        idx = int(choice) - 1
+        if not (0 <= idx < len(OTHER_MEMBERS)):
+            print("无效选择。")
+            return
+    except ValueError:
+        print("无效输入。")
+        return
+
+    char_name = OTHER_MEMBERS[idx]
+    char_info = CHARACTERS[char_name]
+    recipient = db.get_user_by_name(char_name)
+    if not recipient:
+        print(f"[ERROR] 用户 '{char_name}' 不存在。")
+        return
+
+    conv_id = db.get_or_create_private_chat(advisor[0], recipient[0])
+
+    print(f"\n{'='*60}")
+    print(f"  私聊模拟 — {project_name}")
+    print(f"  你扮演: 导师  |  LLM 扮演: {char_name}")
+    print(f"  命令: /sync /history /ask /exit")
+    print(f"{'='*60}\n")
+
+    # Load and display recent history
+    msgs = db.get_conversation_messages(conv_id)
+    history = []
+    if msgs:
+        recent = msgs[-10:]
+        if len(msgs) > 10:
+            print(f"  ... ({len(msgs) - 10} earlier messages) ...\n")
+        for m in recent:
+            print_bubble(m[3], m[1])
+            history.append({"name": m[3], "message": m[1]})
+        print()
+
+    while True:
+        try:
+            raw = input("你 > ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\n\n会话结束。")
+            break
+
+        if not raw:
+            continue
+
+        if raw.startswith("/"):
+            parts = raw.split(maxsplit=1)
+            cmd = parts[0].lower()
+            args = parts[1] if len(parts) > 1 else ""
+
+            if cmd == "/exit":
+                break
+
+            elif cmd == "/sync":
+                _get_sync()(conv_id)
+
+            elif cmd == "/history":
+                print()
+                for entry in history:
+                    print_bubble(entry["name"], entry["message"])
+                print()
+
+            elif cmd == "/ask":
+                if not args:
+                    print("[!] 用法: /ask <问题>")
+                else:
+                    app.cmd_ask("导师", args)
+
+            elif cmd == "/help":
+                print("""
+  私聊命令:
+    /sync       同步对话至知识库
+    /history    查看本次对话历史
+    /ask <问题> 查询知识库
+    /exit       退出
+""")
+            else:
+                print(f"[!] 未知命令: {cmd}")
+            continue
+
+        # ── Process human message ──
+        db.add_conversation_message(conv_id, advisor[0], raw)
+        history.append({"name": "导师", "message": raw})
+
+        # Generate LLM response
+        print(f"  ({char_name}正在输入...)")
+        try:
+            response = simulate_single_response(char_name, char_info["persona"], history, raw)
+        except Exception as e:
+            print(f"\n[ERROR] LLM 调用失败: {e}")
+            continue
+
+        if response:
+            msg = response.get("message", "")
+            if msg:
+                db.add_conversation_message(conv_id, recipient[0], msg)
+                history.append({"name": char_name, "message": msg})
+                print_bubble(char_name, msg)
+
+                knowledge = response.get("knowledge")
+                if knowledge and isinstance(knowledge, str) and knowledge.strip():
+                    try:
+                        from rag_engine import store_knowledge
+                        store_knowledge(knowledge, char_name, source_type="message")
+                        print(f"    [已自动存入知识库: {knowledge[:60]}...]")
+                    except Exception as e:
+                        print(f"    [知识存储失败: {e}]")
+        else:
+            print(f"  ({char_name}没有回复)")

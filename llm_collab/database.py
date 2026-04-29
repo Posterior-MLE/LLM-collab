@@ -1,0 +1,572 @@
+import sqlite3
+import json
+import numpy as np
+import os
+from datetime import datetime
+
+_BASE_DIR = os.path.dirname(__file__)
+_PROJECTS_DIR = os.path.join(_BASE_DIR, "projects")
+_REGISTRY = os.path.join(_PROJECTS_DIR, "projects.json")
+_active_project = None
+
+
+def _ensure_projects_dir():
+    os.makedirs(_PROJECTS_DIR, exist_ok=True)
+
+
+def _load_registry():
+    _ensure_projects_dir()
+    if not os.path.exists(_REGISTRY):
+        # Migrate old collab.db if it exists
+        old_db = os.path.join(_BASE_DIR, "collab.db")
+        if os.path.exists(old_db):
+            default = {"name": "default", "created_at": datetime.now().isoformat(), "description": "Auto-migrated project"}
+            _save_registry([default])
+            os.rename(old_db, os.path.join(_PROJECTS_DIR, "default.db"))
+            return [default]
+        return []
+    with open(_REGISTRY, "r") as f:
+        return json.load(f)
+
+
+def _save_registry(registry):
+    _ensure_projects_dir()
+    with open(_REGISTRY, "w") as f:
+        json.dump(registry, f, indent=2, ensure_ascii=False)
+
+
+def list_projects():
+    """Return list of {name, created_at, description} dicts."""
+    return _load_registry()
+
+
+def create_project(name, description=""):
+    """Create a new project DB and register it."""
+    registry = _load_registry()
+    for p in registry:
+        if p["name"] == name:
+            return False  # already exists
+    registry.append({
+        "name": name,
+        "created_at": datetime.now().isoformat(),
+        "description": description,
+    })
+    _save_registry(registry)
+    # Initialize the new DB
+    set_project(name)
+    init_db()
+    seed_users()
+    init_project_config()
+    return True
+
+
+def set_project(name):
+    """Switch active project DB."""
+    global _active_project
+    _active_project = name
+
+
+def _get_db_path():
+    if not _active_project:
+        raise RuntimeError("No project selected. Call set_project() or create_project() first.")
+    return os.path.join(_PROJECTS_DIR, f"{_active_project}.db")
+
+
+def get_conn():
+    return sqlite3.connect(_get_db_path())
+
+def get_active_project():
+    return _active_project
+
+
+def init_db():
+    conn = get_conn()
+    c = conn.cursor()
+    c.executescript("""
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT UNIQUE NOT NULL,
+            role TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            sender_id INTEGER NOT NULL,
+            content TEXT NOT NULL,
+            msg_type TEXT NOT NULL DEFAULT 'routed',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (sender_id) REFERENCES users(id)
+        );
+
+        CREATE TABLE IF NOT EXISTS message_routes (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            message_id INTEGER NOT NULL,
+            recipient_id INTEGER NOT NULL,
+            summarized_content TEXT,
+            status TEXT DEFAULT 'pending_confirm',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (message_id) REFERENCES messages(id),
+            FOREIGN KEY (recipient_id) REFERENCES users(id)
+        );
+
+        CREATE TABLE IF NOT EXISTS knowledge_entries (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            content TEXT NOT NULL,
+            source_type TEXT NOT NULL,
+            source_message_id INTEGER,
+            submitter_id INTEGER NOT NULL,
+            embedding BLOB,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (source_message_id) REFERENCES messages(id),
+            FOREIGN KEY (submitter_id) REFERENCES users(id)
+        );
+
+        CREATE TABLE IF NOT EXISTS conversations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            topic TEXT NOT NULL,
+            created_by INTEGER NOT NULL,
+            chat_type TEXT DEFAULT 'private',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (created_by) REFERENCES users(id)
+        );
+
+        CREATE TABLE IF NOT EXISTS conversation_participants (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id INTEGER NOT NULL,
+            user_id INTEGER NOT NULL,
+            FOREIGN KEY (conversation_id) REFERENCES conversations(id),
+            FOREIGN KEY (user_id) REFERENCES users(id)
+        );
+
+        CREATE TABLE IF NOT EXISTS conversation_messages (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            conversation_id INTEGER NOT NULL,
+            sender_id INTEGER NOT NULL,
+            content TEXT NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (conversation_id) REFERENCES conversations(id),
+            FOREIGN KEY (sender_id) REFERENCES users(id)
+        );
+
+        CREATE TABLE IF NOT EXISTS project_config (
+            key TEXT PRIMARY KEY,
+            value TEXT
+        );
+    """)
+    # Migration: add chat_type to existing tables if missing
+    try:
+        c.execute("ALTER TABLE conversations ADD COLUMN chat_type TEXT DEFAULT 'private'")
+    except:
+        pass
+    conn.commit()
+    conn.close()
+
+
+def seed_users():
+    conn = get_conn()
+    c = conn.cursor()
+    users = [
+        ("导师", "Advisor"),
+        ("老组员A", "Senior Member A"),
+        ("老组员B", "Senior Member B"),
+        ("新组员C", "Junior Member C"),
+    ]
+    for name, role in users:
+        c.execute("INSERT OR IGNORE INTO users (name, role) VALUES (?, ?)", (name, role))
+    conn.commit()
+    conn.close()
+
+
+# ── User CRUD ──
+
+def get_users():
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("SELECT id, name, role FROM users ORDER BY id")
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def get_user_by_name(name):
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("SELECT id, name, role FROM users WHERE name = ?", (name,))
+    row = c.fetchone()
+    conn.close()
+    return row
+
+
+def get_user_by_id(user_id):
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("SELECT id, name, role FROM users WHERE id = ?", (user_id,))
+    row = c.fetchone()
+    conn.close()
+    return row
+
+
+def add_user(name, role):
+    conn = get_conn()
+    c = conn.cursor()
+    try:
+        c.execute("INSERT INTO users (name, role) VALUES (?, ?)", (name, role))
+        conn.commit()
+        uid = c.lastrowid
+        conn.close()
+        return uid
+    except sqlite3.IntegrityError:
+        conn.close()
+        return None
+
+
+# ── Message CRUD ──
+
+def save_message(sender_id, content, msg_type="routed"):
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute(
+        "INSERT INTO messages (sender_id, content, msg_type) VALUES (?, ?, ?)",
+        (sender_id, content, msg_type),
+    )
+    conn.commit()
+    mid = c.lastrowid
+    conn.close()
+    return mid
+
+
+def get_messages_by_user(user_id, limit=20):
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute(
+        """SELECT m.id, m.content, m.msg_type, m.created_at,
+                  (SELECT name FROM users WHERE id = m.sender_id) as sender_name
+           FROM messages m WHERE m.sender_id = ?
+           ORDER BY m.created_at DESC LIMIT ?""",
+        (user_id, limit),
+    )
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+# ── Routes ──
+
+def save_routes(message_id, routes):
+    """routes: list of (recipient_id, summarized_content)"""
+    conn = get_conn()
+    c = conn.cursor()
+    ids = []
+    for rid, summary in routes:
+        c.execute(
+            "INSERT INTO message_routes (message_id, recipient_id, summarized_content, status) VALUES (?, ?, ?, 'pending_confirm')",
+            (message_id, rid, summary),
+        )
+        ids.append(c.lastrowid)
+    conn.commit()
+    conn.close()
+    return ids
+
+
+def get_pending_routes(user_id):
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute(
+        """SELECT mr.id, mr.message_id, mr.summarized_content, mr.status, mr.created_at,
+                  m.content as original_content,
+                  (SELECT name FROM users WHERE id = m.sender_id) as sender_name
+           FROM message_routes mr
+           JOIN messages m ON mr.message_id = m.id
+           WHERE mr.recipient_id = ? AND mr.status = 'pending_confirm'
+           ORDER BY mr.created_at DESC""",
+        (user_id,),
+    )
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def confirm_route(route_id):
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("UPDATE message_routes SET status = 'sent' WHERE id = ?", (route_id,))
+    conn.commit()
+    conn.close()
+
+
+def mark_route_read(route_id):
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("UPDATE message_routes SET status = 'read' WHERE id = ?", (route_id,))
+    conn.commit()
+    conn.close()
+
+
+def get_sent_routes_for_message(message_id):
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute(
+        """SELECT mr.id, mr.recipient_id, mr.summarized_content, mr.status,
+                  (SELECT name FROM users WHERE id = mr.recipient_id) as recipient_name
+           FROM message_routes mr WHERE mr.message_id = ?""",
+        (message_id,),
+    )
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+# ── Knowledge ──
+
+def add_knowledge(content, submitter_id, source_type, source_message_id=None, embedding=None):
+    conn = get_conn()
+    c = conn.cursor()
+    emb_blob = None
+    if embedding is not None:
+        emb_blob = embedding.astype(np.float32).tobytes()
+    c.execute(
+        "INSERT INTO knowledge_entries (content, source_type, source_message_id, submitter_id, embedding) VALUES (?, ?, ?, ?, ?)",
+        (content, source_type, source_message_id, submitter_id, emb_blob),
+    )
+    conn.commit()
+    kid = c.lastrowid
+    conn.close()
+    return kid
+
+
+def get_all_knowledge_with_embeddings():
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute(
+        """SELECT ke.id, ke.content, ke.embedding, ke.source_type, ke.created_at,
+                  (SELECT name FROM users WHERE id = ke.submitter_id) as submitter_name
+           FROM knowledge_entries ke WHERE ke.embedding IS NOT NULL
+           ORDER BY ke.created_at DESC"""
+    )
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def get_knowledge_by_id(kid):
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("SELECT id, content, source_type, submitter_id, created_at FROM knowledge_entries WHERE id = ?", (kid,))
+    row = c.fetchone()
+    conn.close()
+    return row
+
+
+def get_all_knowledge(limit=50):
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute(
+        """SELECT ke.id, ke.content, ke.source_type, ke.created_at,
+                  (SELECT name FROM users WHERE id = ke.submitter_id) as submitter_name
+           FROM knowledge_entries ke ORDER BY ke.created_at DESC LIMIT ?""",
+        (limit,),
+    )
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+# ── Conversations ──
+
+def create_conversation(topic, created_by, participant_ids, chat_type="private"):
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("INSERT INTO conversations (topic, created_by, chat_type) VALUES (?, ?, ?)",
+              (topic, created_by, chat_type))
+    conv_id = c.lastrowid
+    all_ids = set(participant_ids) | {created_by}
+    for pid in all_ids:
+        c.execute("INSERT INTO conversation_participants (conversation_id, user_id) VALUES (?, ?)", (conv_id, pid))
+    conn.commit()
+    conn.close()
+    return conv_id
+
+
+def get_or_create_group_chat(project_name):
+    """Get or create the single group conversation for this project (chat_type='group')."""
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("SELECT id FROM conversations WHERE chat_type = 'group' LIMIT 1")
+    row = c.fetchone()
+    if row:
+        conn.close()
+        return row[0]
+    # Create group chat with all users
+    c.execute("SELECT id FROM users ORDER BY id")
+    all_ids = [r[0] for r in c.fetchall()]
+    conn.close()
+    admin = get_admin()
+    return create_conversation(f"群聊 — {project_name}", admin[0], all_ids, chat_type="group")
+
+
+def get_or_create_private_chat(user_a_id, user_b_id):
+    """Get or create a private 1-on-1 conversation between two users."""
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("""SELECT c.id FROM conversations c
+                 JOIN conversation_participants cp1 ON c.id = cp1.conversation_id AND cp1.user_id = ?
+                 JOIN conversation_participants cp2 ON c.id = cp2.conversation_id AND cp2.user_id = ?
+                 WHERE c.chat_type = 'private'
+                 AND (SELECT COUNT(*) FROM conversation_participants WHERE conversation_id = c.id) = 2
+                 LIMIT 1""", (user_a_id, user_b_id))
+    row = c.fetchone()
+    if row:
+        conn.close()
+        return row[0]
+    conn.close()
+    ua = get_user_by_id(user_a_id)
+    ub = get_user_by_id(user_b_id)
+    return create_conversation(f"{ua[1]} ↔ {ub[1]}", user_a_id, [user_b_id], chat_type="private")
+
+
+def get_or_create_llm_chat(user_id):
+    """Get or create the LLM assistant conversation for a user (chat_type='llm')."""
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("""SELECT c.id FROM conversations c
+                 JOIN conversation_participants cp ON c.id = cp.conversation_id AND cp.user_id = ?
+                 WHERE c.chat_type = 'llm' LIMIT 1""", (user_id,))
+    row = c.fetchone()
+    if row:
+        conn.close()
+        return row[0]
+    conn.close()
+    user = get_user_by_id(user_id)
+    return create_conversation(f"LLM 助手 — {user[1]}", user_id, [], chat_type="llm")
+
+
+def get_conversation_chat_type(conv_id):
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("SELECT chat_type FROM conversations WHERE id = ?", (conv_id,))
+    row = c.fetchone()
+    conn.close()
+    return row[0] if row else None
+
+
+def add_conversation_message(conversation_id, sender_id, content):
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute(
+        "INSERT INTO conversation_messages (conversation_id, sender_id, content) VALUES (?, ?, ?)",
+        (conversation_id, sender_id, content),
+    )
+    conn.commit()
+    mid = c.lastrowid
+    conn.close()
+    return mid
+
+
+def get_conversation(conv_id):
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("SELECT id, topic, created_by, created_at FROM conversations WHERE id = ?", (conv_id,))
+    conv = c.fetchone()
+    if not conv:
+        conn.close()
+        return None
+    c.execute(
+        """SELECT cm.id, cm.content, cm.created_at,
+                  (SELECT name FROM users WHERE id = cm.sender_id) as sender_name
+           FROM conversation_messages cm WHERE cm.conversation_id = ?
+           ORDER BY cm.created_at ASC""",
+        (conv_id,),
+    )
+    msgs = c.fetchall()
+    c.execute(
+        """SELECT u.name, u.role FROM conversation_participants cp
+           JOIN users u ON cp.user_id = u.id WHERE cp.conversation_id = ?""",
+        (conv_id,),
+    )
+    participants = c.fetchall()
+    conn.close()
+    return {"id": conv[0], "topic": conv[1], "created_by": conv[2], "created_at": conv[3],
+            "messages": msgs, "participants": participants}
+
+
+def get_conversations_for_user(user_id):
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute(
+        """SELECT c.id, c.topic, c.created_at FROM conversations c
+           JOIN conversation_participants cp ON c.id = cp.conversation_id
+           WHERE cp.user_id = ? ORDER BY c.created_at DESC""",
+        (user_id,),
+    )
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def get_conversation_messages(conv_id):
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute(
+        """SELECT cm.id, cm.content, cm.created_at,
+                  (SELECT name FROM users WHERE id = cm.sender_id) as sender_name
+           FROM conversation_messages cm WHERE cm.conversation_id = ?
+           ORDER BY cm.created_at ASC""",
+        (conv_id,),
+    )
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def get_conversation_message_count(conv_id):
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("SELECT COUNT(*) FROM conversation_messages WHERE conversation_id = ?", (conv_id,))
+    row = c.fetchone()
+    conn.close()
+    return row[0] if row else 0
+
+
+# ── Project Config ──
+
+def get_project_config(key, default=None):
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("SELECT value FROM project_config WHERE key = ?", (key,))
+    row = c.fetchone()
+    conn.close()
+    if row:
+        return row[0]
+    return default
+
+
+def set_project_config(key, value):
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("INSERT OR REPLACE INTO project_config (key, value) VALUES (?, ?)", (key, str(value)))
+    conn.commit()
+    conn.close()
+
+
+def init_project_config():
+    """Initialize default project config after seeding users."""
+    if get_admin() is None:
+        users = get_users()
+        if users:
+            set_project_config("admin_user_id", users[0][0])
+    if get_project_config("auto_sync_count") is None:
+        set_project_config("auto_sync_count", 0)  # 0 = disabled
+
+
+def get_admin():
+    """Return admin user (id, name, role) or None."""
+    uid = get_project_config("admin_user_id")
+    if uid:
+        return get_user_by_id(int(uid))
+    return None
+
+
+def is_admin(user_id):
+    admin = get_admin()
+    return admin is not None and admin[0] == user_id

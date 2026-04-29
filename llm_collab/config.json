@@ -1,0 +1,15 @@
+{
+    "llm": {
+        "api_key": "${DEEPSEEK_API_KEY}",
+        "base_url": "https://api.deepseek.com/v1",
+        "model": "deepseek-v4-flash"
+    },
+    "embedding": {
+        "api_key": "${QWEN_API_KEY}",
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "model": "text-embedding-v4"
+    },
+    "database": {
+        "path": "collab.db"
+    }
+}

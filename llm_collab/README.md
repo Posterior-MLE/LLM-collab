@@ -1,0 +1,252 @@
+# LLM-Collab
+
+以 LLM 为中心路由的科研协作系统。消息经过 LLM 理解意图、确定接收者、生成摘要后再分发，所有交流自动沉淀为可检索的知识库。
+
+## 快速开始
+
+```bash
+# 1. 设置环境变量
+export DEEPSEEK_API_KEY="sk-your-deepseek-key"
+export QWEN_API_KEY="sk-your-qwen-key"
+
+# 2. 安装依赖
+pip install -r requirements.txt
+
+# 3. 启动
+python main.py
+
+# 或跳过交互直接进入
+python main.py -p my_research -u 导师 -m llm
+```
+
+首次启动会引导创建项目，之后每次可选择已有项目或新建。
+
+## 项目结构
+
+```
+llm_collab/
+├── main.py              # 入口：项目 → 用户 → 模式
+├── group_chat.py        # 模式1：项目群聊
+├── private_chat.py      # 模式2：1对1私聊
+├── llm_chat.py          # 模式3：LLM 助手
+├── simulator.py         # 虚拟实验室（独立运行）
+├── database.py          # SQLite 数据层
+├── llm_client.py        # LLM API 封装
+├── router.py            # 消息路由
+├── rag_engine.py        # RAG 检索
+├── config.json          # API 配置
+└── projects/            # 项目数据库（相互隔离）
+    ├── projects.json
+    ├── project_a.db
+    └── project_b.db
+```
+
+## 启动流程
+
+```
+python main.py
+  → 选择/新建项目
+    → 选择用户身份
+      → 选择交流模式 [1/2/3]
+```
+
+**CLI 参数：**
+
+| 参数 | 说明 |
+|------|------|
+| `-p <name>`, `--project` | 指定项目 |
+| `-u <name>`, `--user` | 指定用户 |
+| `-m <mode>`, `--mode` | 指定模式：`group`(1), `private`(2), `llm`(3) |
+
+## 配置
+
+编辑 `config.json`，LLM 和 Embedding 分别配置，API Key 通过环境变量注入：
+
+```json
+{
+    "llm": {
+        "api_key": "${DEEPSEEK_API_KEY}",
+        "base_url": "https://api.deepseek.com/v1",
+        "model": "DeepSeek-V4-Flash"
+    },
+    "embedding": {
+        "api_key": "${QWEN_API_KEY}",
+        "base_url": "https://dashscope.aliyuncs.com/compatible-mode/v1",
+        "model": "text-embedding-v4"
+    }
+}
+```
+
+支持任意 OpenAI 兼容接口，切换 provider 只需修改 `base_url` 和 `model`。
+
+## 三种交流模式
+
+### 模式 1：项目群聊 (`group_chat.py`)
+
+项目全员自动参与，每个项目只有一个群聊。消息所有人可见。
+
+| 命令 | 权限 | 说明 |
+|------|------|------|
+| 直接输入 | 全员 | 发送群消息 |
+| `/sync` | 管理员 | 同步群聊至知识库 |
+| `/history` | 全员 | 查看历史消息 |
+| `/members` | 全员 | 查看群成员 |
+| `/ask <问题>` | 全员 | 查询知识库 |
+| `/exit` | 全员 | 返回模式选择 |
+
+管理员默认为项目第一个用户（导师），可在 `project_config` 表中修改。支持配置自动 sync：每 N 条消息自动触发一次。
+
+### 模式 2：私聊 (`private_chat.py`)
+
+一对一私密对话。进入后选择聊天对象，私聊记录仅双方可见。
+
+| 命令 | 权限 | 说明 |
+|------|------|------|
+| 直接输入 | 双方 | 发送私聊消息 |
+| `/sync` | 任意一方 | 同步对话至知识库 |
+| `/history` | 双方 | 查看历史消息 |
+| `/ask <问题>` | 双方 | 查询知识库 |
+| `/exit` | 双方 | 返回模式选择 |
+
+### 模式 3：LLM 助手 (`llm_chat.py`)
+
+与项目专属 AI 对话。每个用户在每个项目中拥有独立的 LLM 对话线程。
+
+| 命令 | 说明 |
+|------|------|
+| `/send <消息>` | 经 LLM 分析意图，路由发送给相关成员 |
+| `/ask <问题>` | RAG 查询知识库，无结果时自动建议联系人 |
+| `/commit <内容>` | 提交知识到知识库 |
+| `/inbox` | 查看待处理的路由消息 |
+| `/kb` | 查看知识库条目 |
+| `/users` | 查看项目成员 |
+| `/history` | 当前 LLM 对话历史 |
+| `/help` | 显示帮助 |
+| `/exit` | 返回模式选择 |
+| 直接输入 | 与 LLM 自由对话 |
+
+## 核心概念
+
+```
+发送者 ──→ LLM 路由器 ──→ 分析意图、确定接收者、生成摘要
+                │
+                ├──→ 消息分发至各接收者 inbox
+                │
+                └──→ 知识提取 → embedding → 知识库
+                                          │
+提问者 ──→ embedding 检索 ──→ LLM 生成答案 ←──┘
+```
+
+- **路由消息**：消息不直接发人，而是经由 LLM 判断该通知谁、说什么，发送者手动确认后发出
+- **知识沉淀**：交流中的关键信息自动提取入库（`/commit`），对话可手动同步（`/sync`）
+- **RAG 问答**：提问时先检索知识库，由 LLM 综合回答；若信息不足，建议应联系谁并创建对话通道
+
+## 典型场景
+
+**场景一：导师在 LLM 助手中发送路由消息**
+
+```
+[导师 → LLM]> /send 请问实验A的进展如何？
+
+[SEND] 导师: 请问实验A的进展如何？
+Analyzing via LLM router...
+
+Intent: ask_question
+Routes (2):
+  → 老组员A: 导师询问实验A进展，请汇报当前状态
+  → 老组员B: 导师询问实验A进展，如有结果请同步
+
+Confirm sending? (y/n): y
+[OK] 2 routes confirmed and sent.
+```
+
+**场景二：组员在 LLM 助手中提交知识**
+
+```
+[老组员A → LLM]> /commit 实验A数据采集完成，测试集准确率92.3%，比baseline高4个百分点
+
+[OK] Knowledge committed (ID: 5)
+```
+
+**场景三：查询知识库**
+
+```
+[导师 → LLM]> /ask 实验A准确率？
+
+Answer (confidence: high):
+实验A在测试集上准确率为92.3%，比baseline高4个百分点。
+Based on 1 knowledge entries.
+```
+
+**场景四：知识不足时自动牵线**
+
+```
+[导师 → LLM]> /ask 实验B的进度如何？
+
+No relevant knowledge found in the database.
+Analyzing who might have this information...
+
+老组员B可能负责实验B的推进，建议直接询问。
+Suggested contacts:
+  - 老组员B: 负责实验B的日常工作
+
+[OK] Auto-created conversation #3
+```
+
+**场景五：群聊中同步至知识库**
+
+```
+[导师]> 大家好，实验A的结果出来了
+[老组员A]> 准确率92.3%，比baseline高4个点
+[新组员C]> 厉害！能分享一下详细数据吗？
+
+[导师]> /sync
+  正在同步...
+  [OK] 已同步 (Knowledge ID: 6)
+  摘要: 实验A测试准确率92.3%，团队确认结果并计划分享详细数据...
+```
+
+## 虚拟实验室 (`simulator.py`)
+
+独立于主系统的虚拟群聊环境。你固定扮演**导师**，其余三人（老组员A/B、新组员C）由 LLM 角色扮演，像真实群聊一样互动。
+
+```bash
+python simulator.py              # 选择项目后进入
+python simulator.py -p my_project # 指定项目
+```
+
+LLM 根据对话历史判断谁会自然接话并生成回复（非三人全回）。团队成员在聊天中提到的事实信息（数据、结论、进展）会自动存入知识库。
+
+**群聊内可用命令：**
+
+| 命令 | 说明 |
+|------|------|
+| 直接输入 | 群聊发言 |
+| `/ask <问题>` | 查询知识库 |
+| `/sync` | 同步对话至知识库 |
+| `/history` | 查看本次对话历史 |
+| `/send <消息>` | 经 LLM 路由发送 |
+| `/knowledge <内容>` | 同 `/commit`，提交知识 |
+| `/inbox` | 查看待处理消息 |
+| `/users` | 查看项目成员 |
+| `/kb` | 查看知识库条目 |
+| `/conversations` | 查看对话列表 |
+| `/exit` | 退出 |
+
+## 项目隔离与权限
+
+- 每个项目拥有独立的 SQLite 数据库（`projects/<name>.db`）
+- 项目管理通过 `projects/projects.json` 注册表
+- 每个项目有独立的管理员（默认导师），可在 `project_config` 表修改
+- 群聊 `/sync` 仅管理员可用；私聊双方均可 `/sync`
+- 支持配置群聊自动 sync（`project_config.auto_sync_count`），0 表示禁用
+
+## 扩展用户
+
+```python
+import database as db
+db.set_project("my_research")
+db.add_user("新成员", "Role description")
+```
+
+新增用户会自动加入项目群聊和路由系统。
