@@ -29,7 +29,17 @@ llm_collab/
 ├── group_chat.py        # 模式1：项目群聊
 ├── private_chat.py      # 模式2：1对1私聊
 ├── llm_chat.py          # 模式3：LLM 助手
-├── simulator.py         # 虚拟实验室（独立运行）
+├── simulator.py         # 虚拟实验室入口（薄包装）
+├── simulator/           # 虚拟实验室包
+│   ├── __init__.py
+│   ├── main.py          #   入口 & 模式分发
+│   ├── characters.py    #   角色定义
+│   ├── display.py       #   显示工具
+│   ├── search.py        #   联网搜索
+│   ├── simulation.py    #   LLM 模拟核心
+│   ├── ask.py           #   /ask 流程（知识查询→联系人→私聊）
+│   ├── group_sim.py     #   群聊模拟
+│   └── private_sim.py   #   私聊模拟
 ├── database.py          # SQLite 数据层
 ├── llm_client.py        # LLM API 封装
 ├── router.py            # 消息路由
@@ -208,29 +218,35 @@ Suggested contacts:
 
 ## 虚拟实验室 (`simulator.py`)
 
-独立于主系统的虚拟群聊环境。你固定扮演**导师**，其余三人（老组员A/B、新组员C）由 LLM 角色扮演，像真实群聊一样互动。
+独立于主系统的 LLM 角色扮演模拟环境。你固定扮演**导师**，其余三人（老组员A/B、新组员C）由 LLM 角色扮演。支持三种交流模式。
 
 ```bash
-python simulator.py              # 选择项目后进入
-python simulator.py -p my_project # 指定项目
+python simulator.py                     # 交互选择项目和模式
+python simulator.py -p my_project       # 指定项目，交互选模式
+python simulator.py -p my_project -m group  # 直接进入群聊模式
+python -m llm_collab.simulator.main     # 模块方式运行
 ```
 
-LLM 根据对话历史判断谁会自然接话并生成回复（非三人全回）。团队成员在聊天中提到的事实信息（数据、结论、进展）会自动存入知识库。
+### 三种模拟模式
 
-**群聊内可用命令：**
+| 模式 | 参数 | 说明 |
+|------|------|------|
+| 项目群聊 | `-m group` | LLM 扮演全体组员，根据对话历史判断谁会自然接话 |
+| 私聊 | `-m private` | 选择一名组员，LLM 扮演该角色进行 1 对 1 对话 |
+| LLM 助手 | `-m llm` | 与项目专属 AI 对话（同主系统模式 3） |
+
+### 联网搜索
+
+LLM 角色可自主判断是否需要联网搜索来获取真实信息，使模拟对话更具协作价值，而非凭空生成内容。
+
+**群聊/私聊内可用命令：**
 
 | 命令 | 说明 |
 |------|------|
-| 直接输入 | 群聊发言 |
+| 直接输入 | 发言 |
 | `/ask <问题>` | 查询知识库 |
 | `/sync` | 同步对话至知识库 |
 | `/history` | 查看本次对话历史 |
-| `/send <消息>` | 经 LLM 路由发送 |
-| `/knowledge <内容>` | 同 `/commit`，提交知识 |
-| `/inbox` | 查看待处理消息 |
-| `/users` | 查看项目成员 |
-| `/kb` | 查看知识库条目 |
-| `/conversations` | 查看对话列表 |
 | `/exit` | 退出 |
 
 ## 项目隔离与权限

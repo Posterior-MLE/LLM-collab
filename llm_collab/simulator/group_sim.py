@@ -3,6 +3,7 @@
 import database as db
 import llm_chat as app
 
+from .ask import sim_private_chat
 from .characters import OTHER_MEMBERS
 from .display import print_bubble
 from .simulation import simulate_responses
@@ -91,7 +92,7 @@ def run_group_simulation(project_name):
                 if not args:
                     print("[!] 用法: /ask <问题>")
                 else:
-                    app.cmd_ask("导师", args)
+                    app.cmd_ask("导师", args, chat_func=sim_private_chat)
 
             elif cmd == "/inbox":
                 app.cmd_inbox("导师")

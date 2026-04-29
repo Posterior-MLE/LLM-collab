@@ -167,8 +167,12 @@ def cmd_send(user_name, content):
         print("[!] Discarded.")
 
 
-def cmd_ask(user_name, question):
-    """RAG query with LLM-analyzed contact suggestions."""
+def cmd_ask(user_name, question, chat_func=None):
+    """RAG query with LLM-analyzed contact suggestions.
+
+    chat_func: if provided, called as chat_func(user, recipient) to enter
+    private chat instead of private_chat.run_with_recipient (used by simulator).
+    """
     print_sep()
     print(f"[ASK] {user_name}: {question}")
     print("Searching knowledge base...")
@@ -194,7 +198,7 @@ def cmd_ask(user_name, question):
             if suggested:
                 names = [c.get("name", c) if isinstance(c, dict) else c for c in suggested]
                 print(f"Suggested contacts: {', '.join(names)}")
-            _enter_contact_selection(user_name, suggested, question)
+            _enter_contact_selection(user_name, suggested, question, chat_func)
     else:
         print(result.get("message", "No results found."))
         print("\nAnalyzing who might have this information...")
@@ -204,16 +208,20 @@ def cmd_ask(user_name, question):
             print(f"\n{llm_result['suggestion']}")
             contacts = llm_result.get("suggested_contacts", [])
             if contacts:
-                _enter_contact_selection(user_name, contacts, question)
+                _enter_contact_selection(user_name, contacts, question, chat_func)
             else:
                 print("No relevant contacts identified.")
         except Exception as e:
             print(f"[ERROR] {e}")
 
 
-def _enter_contact_selection(current_user_name, contacts, question):
+def _enter_contact_selection(current_user_name, contacts, question, chat_func=None):
     """Show LLM-analyzed contact list. User picks one → private chat → return to list.
-    Already-contacted people are marked with [已联系]."""
+    Already-contacted people are marked with [已联系].
+
+    chat_func: if provided, called as chat_func(user, recipient) to enter
+    private chat instead of private_chat.run_with_recipient (used by simulator).
+    """
     current_user = db.get_user_by_name(current_user_name)
     if not current_user:
         return
@@ -261,7 +269,10 @@ def _enter_contact_selection(current_user_name, contacts, question):
             if 0 <= idx < len(valid):
                 c, recipient = valid[idx]
                 print(f"\n进入与 {c['name']} 的私聊...")
-                private_chat.run_with_recipient(current_user, recipient)
+                if chat_func:
+                    chat_func(current_user, recipient)
+                else:
+                    private_chat.run_with_recipient(current_user, recipient)
                 contacted.add(c["name"])
                 print(f"\n已返回联系人列表。")
             else:
