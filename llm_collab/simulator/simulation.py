@@ -5,39 +5,19 @@ import llm_client as llm
 
 from .characters import build_personas_block
 from .display import format_history
-from .search import web_search, should_search
 
 
 def simulate_responses(history, advisor_message):
     """Generate responses from team members based on conversation context.
-    Phase 1: LLM decides if web search is needed.
-    Phase 2: Generate responses (with search results if available).
     Returns list of {name, message, knowledge} dicts.
     """
 
-    # Phase 1: Search decision (lightweight LLM call)
-    search_block = ""
-    try:
-        search_query = should_search(history, advisor_message)
-        if search_query:
-            print(f"  (联网搜索: {search_query}...)")
-            search_results = web_search(search_query)
-            if search_results:
-                search_block = f"""
-
-以下是从互联网检索到的相关信息，请参考这些真实信息使回复更准确（如果信息与当前讨论相关请自然引用，无关则忽略）：
-
-{search_results}"""
-    except Exception:
-        pass  # Search failure shouldn't block the chat
-
-    # Phase 2: Generate responses
     personas = build_personas_block()
     history_text = format_history(history)
 
     system = f"""你是一个科研群组聊天模拟器。你将同时扮演以下三位成员：
 
-{personas}{search_block}
+{personas}
 
 规则：
 1. 根据对话历史和导师的最新发言，判断哪些成员会自然地回复
@@ -76,34 +56,15 @@ def simulate_responses(history, advisor_message):
 
 def simulate_single_response(character_name, persona, history, user_message):
     """Generate a response from ONE character in private chat.
-    Phase 1: LLM decides if web search is needed.
-    Phase 2: Generate response (with search results if available).
     Returns {name, message, knowledge} dict, or None if the character wouldn't reply.
     """
 
-    # Phase 1: Search decision
-    search_block = ""
-    try:
-        search_query = should_search(history, user_message)
-        if search_query:
-            print(f"  (联网搜索: {search_query}...)")
-            search_results = web_search(search_query)
-            if search_results:
-                search_block = f"""
-
-以下是从互联网检索到的相关信息，请参考这些真实信息使回复更准确（如果信息与当前讨论相关请自然引用，无关则忽略）：
-
-{search_results}"""
-    except Exception:
-        pass
-
-    # Phase 2: Generate response
     history_text = format_history(history)
 
     system = f"""你是一个科研私聊模拟器。你将扮演以下成员：
 
 ### {character_name}
-{persona}{search_block}
+{persona}
 
 规则：
 1. 根据对话历史，以 {character_name} 的身份自然地回复导师的私聊

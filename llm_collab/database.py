@@ -145,6 +145,7 @@ def init_db():
             sender_id INTEGER NOT NULL,
             content TEXT NOT NULL,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            synced INTEGER DEFAULT 0,
             FOREIGN KEY (conversation_id) REFERENCES conversations(id),
             FOREIGN KEY (sender_id) REFERENCES users(id)
         );
@@ -153,10 +154,43 @@ def init_db():
             key TEXT PRIMARY KEY,
             value TEXT
         );
+
+        CREATE TABLE IF NOT EXISTS knowledge_entities (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            knowledge_id INTEGER NOT NULL,
+            entity_name TEXT NOT NULL,
+            entity_type TEXT,
+            submitter_id INTEGER NOT NULL,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (knowledge_id) REFERENCES knowledge_entries(id),
+            FOREIGN KEY (submitter_id) REFERENCES users(id)
+        );
+
+        CREATE TABLE IF NOT EXISTS entity_relations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            entity_a TEXT NOT NULL,
+            entity_b TEXT NOT NULL,
+            co_occurrence_count INTEGER DEFAULT 1,
+            UNIQUE(entity_a, entity_b)
+        );
+
+        CREATE TABLE IF NOT EXISTS expertise_communities (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            label TEXT,
+            entity_names TEXT,
+            summary TEXT,
+            key_contributors TEXT,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
     """)
     # Migration: add chat_type to existing tables if missing
     try:
         c.execute("ALTER TABLE conversations ADD COLUMN chat_type TEXT DEFAULT 'private'")
+    except:
+        pass
+    # Migration: add synced flag to conversation_messages
+    try:
+        c.execute("ALTER TABLE conversation_messages ADD COLUMN synced INTEGER DEFAULT 0")
     except:
         pass
     conn.commit()
@@ -557,6 +591,8 @@ def init_project_config():
             set_project_config("admin_user_id", users[0][0])
     if get_project_config("auto_sync_count") is None:
         set_project_config("auto_sync_count", 0)  # 0 = disabled
+    if get_project_config("rag_mode") is None:
+        set_project_config("rag_mode", "graph")
 
 
 def get_admin():
@@ -570,3 +606,225 @@ def get_admin():
 def is_admin(user_id):
     admin = get_admin()
     return admin is not None and admin[0] == user_id
+
+
+# ── Graph RAG: Entities ──
+
+def add_knowledge_entity(knowledge_id, entity_name, entity_type, submitter_id):
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute(
+        "INSERT INTO knowledge_entities (knowledge_id, entity_name, entity_type, submitter_id) VALUES (?, ?, ?, ?)",
+        (knowledge_id, entity_name, entity_type, submitter_id),
+    )
+    conn.commit()
+    eid = c.lastrowid
+    conn.close()
+    return eid
+
+
+def get_entities_for_knowledge(knowledge_id):
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute(
+        "SELECT id, entity_name, entity_type, submitter_id FROM knowledge_entities WHERE knowledge_id = ?",
+        (knowledge_id,),
+    )
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def get_all_entities():
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("SELECT DISTINCT entity_name, entity_type FROM knowledge_entities ORDER BY entity_name")
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def get_submitters_for_entity(entity_name):
+    """Return list of (submitter_id, submitter_name, knowledge_id, knowledge_content) for an entity."""
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute(
+        """SELECT ke.submitter_id, u.name, ke.knowledge_id, k.content
+           FROM knowledge_entities ke
+           JOIN users u ON ke.submitter_id = u.id
+           JOIN knowledge_entries k ON ke.knowledge_id = k.id
+           WHERE ke.entity_name = ?""",
+        (entity_name,),
+    )
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def get_entity_count():
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("SELECT COUNT(DISTINCT entity_name) FROM knowledge_entities")
+    row = c.fetchone()
+    conn.close()
+    return row[0] if row else 0
+
+
+# ── Graph RAG: Entity Relations ──
+
+def upsert_entity_relation(entity_a, entity_b):
+    """Increment co-occurrence count between two entities."""
+    if entity_a == entity_b:
+        return
+    a, b = sorted([entity_a, entity_b])
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute(
+        """INSERT INTO entity_relations (entity_a, entity_b, co_occurrence_count)
+           VALUES (?, ?, 1)
+           ON CONFLICT(entity_a, entity_b)
+           DO UPDATE SET co_occurrence_count = co_occurrence_count + 1""",
+        (a, b),
+    )
+    conn.commit()
+    rid = c.lastrowid
+    conn.close()
+    return rid
+
+
+def get_all_entity_relations():
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("SELECT entity_a, entity_b, co_occurrence_count FROM entity_relations ORDER BY co_occurrence_count DESC")
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def get_neighbor_entities(entity_name):
+    """Return all entities connected to entity_name, with co-occurrence counts."""
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute(
+        """SELECT entity_b, co_occurrence_count FROM entity_relations WHERE entity_a = ?
+           UNION ALL
+           SELECT entity_a, co_occurrence_count FROM entity_relations WHERE entity_b = ?""",
+        (entity_name, entity_name),
+    )
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def get_relation_count():
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("SELECT COUNT(*) FROM entity_relations")
+    row = c.fetchone()
+    conn.close()
+    return row[0] if row else 0
+
+
+# ── Graph RAG: Expertise Communities ──
+
+def clear_communities():
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("DELETE FROM expertise_communities")
+    conn.commit()
+    conn.close()
+
+
+def add_community(label, entity_names, summary, key_contributors):
+    conn = get_conn()
+    c = conn.cursor()
+    import json
+    c.execute(
+        "INSERT INTO expertise_communities (label, entity_names, summary, key_contributors) VALUES (?, ?, ?, ?)",
+        (label, json.dumps(entity_names, ensure_ascii=False), summary, json.dumps(key_contributors, ensure_ascii=False)),
+    )
+    conn.commit()
+    cid = c.lastrowid
+    conn.close()
+    return cid
+
+
+def get_all_communities():
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("SELECT id, label, entity_names, summary, key_contributors FROM expertise_communities ORDER BY id")
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def get_communities_for_entity(entity_name):
+    """Find communities that contain this entity."""
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("SELECT id, label, entity_names, summary, key_contributors FROM expertise_communities")
+    rows = c.fetchall()
+    conn.close()
+    import json
+    result = []
+    for row in rows:
+        entities = json.loads(row[2]) if row[2] else []
+        if entity_name in entities:
+            result.append({
+                "id": row[0],
+                "label": row[1],
+                "entity_names": entities,
+                "summary": row[3],
+                "key_contributors": json.loads(row[4]) if row[4] else [],
+            })
+    return result
+
+
+def get_community_count():
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("SELECT COUNT(*) FROM expertise_communities")
+    row = c.fetchone()
+    conn.close()
+    return row[0] if row else 0
+
+
+def get_project_config_int(key, default=0):
+    """Get project config as int."""
+    val = get_project_config(key)
+    if val is None:
+        return default
+    try:
+        return int(val)
+    except (ValueError, TypeError):
+        return default
+
+
+# ── Sync tracking ──
+
+def get_unsynced_conversation_messages(conv_id):
+    """Return conversation messages that haven't been synced to knowledge base.
+    Excludes [SYS] system messages.
+    """
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute(
+        """SELECT cm.id, cm.content, cm.sender_id,
+                  (SELECT name FROM users WHERE id = cm.sender_id) as sender_name
+           FROM conversation_messages cm
+           WHERE cm.conversation_id = ? AND cm.synced = 0
+           AND cm.content NOT LIKE '[SYS]%'
+           ORDER BY cm.id ASC""",
+        (conv_id,),
+    )
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def mark_conversation_message_synced(msg_id):
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("UPDATE conversation_messages SET synced = 1 WHERE id = ?", (msg_id,))
+    conn.commit()
+    conn.close()

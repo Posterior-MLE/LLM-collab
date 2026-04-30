@@ -35,7 +35,7 @@ def sync_session(conv_id):
 
 
 def select_project_sim():
-    """Simplified project selection for simulator."""
+    """Project selection. Returns project name, or None to exit program."""
     projects = db.list_projects()
     if not projects:
         print("没有找到项目。请先用 main.py 创建一个项目。")
@@ -43,7 +43,7 @@ def select_project_sim():
         name = input("Project name: ").strip()
         if not name:
             print("项目名不能为空。")
-            sys.exit(1)
+            return None
         desc = input("Description (optional): ").strip()
         db.create_project(name, desc)
         return name
@@ -51,7 +51,10 @@ def select_project_sim():
     print("\n可用项目:")
     for i, p in enumerate(projects):
         print(f"  [{i+1}] {p['name']}  ({p.get('description', '')})")
+    print(f"  [0] 退出")
     choice = input("\n选择项目: ").strip()
+    if choice == "0":
+        return None
     try:
         idx = int(choice) - 1
         if 0 <= idx < len(projects):
@@ -59,17 +62,20 @@ def select_project_sim():
     except ValueError:
         pass
     print("无效选择。")
-    sys.exit(1)
+    return None
 
 
 def select_mode():
-    """Select communication mode."""
+    """Select communication mode. Returns mode string, or None to go back."""
     print("""
   选择对话模式:
     [1] 项目群聊 — LLM 扮演全体组员
     [2] 私聊     — LLM 扮演指定组员
-    [3] LLM助手  — 与项目 AI 对话""")
+    [3] LLM助手  — 与项目 AI 对话
+    [0] 返回项目选择""")
     choice = input("\n选择模式 [1/2/3]: ").strip()
+    if choice == "0":
+        return None
     mode_map = {"1": "group", "2": "private", "3": "llm"}
     mode = mode_map.get(choice)
     if not mode:
@@ -84,46 +90,60 @@ def main():
     parser.add_argument("--mode", "-m", type=str, help="Mode: group/private/llm (or 1/2/3)")
     args = parser.parse_args()
 
-    # ── Project selection ──
-    if args.project:
-        if args.project not in [p["name"] for p in db.list_projects()]:
-            print(f"项目 '{args.project}' 不存在。")
-            sys.exit(1)
-        project_name = args.project
-    else:
-        project_name = select_project_sim()
+    had_cli_project = bool(args.project)
+    had_cli_mode = bool(args.mode)
 
-    # ── Mode selection ──
-    if args.mode:
-        mode_map = {"1": "group", "2": "private", "3": "llm",
-                    "group": "group", "private": "private", "llm": "llm"}
-        mode = mode_map.get(args.mode.lower())
-        if not mode:
-            print(f"无效模式: {args.mode}。可选: group/private/llm (或 1/2/3)")
-            sys.exit(1)
-    else:
-        mode = select_mode()
+    while True:
+        # ── Project selection ──
+        if had_cli_project:
+            project_name = args.project
+            if project_name not in [p["name"] for p in db.list_projects()]:
+                print(f"项目 '{project_name}' 不存在。")
+                return
+        else:
+            project_name = select_project_sim()
+            if project_name is None:
+                return  # User chose exit
 
-    # ── Init project ──
-    db.set_project(project_name)
-    db.init_db()
-    db.seed_users()
-    db.init_project_config()
+        # ── Init project ──
+        db.set_project(project_name)
+        db.init_db()
+        db.seed_users()
+        db.init_project_config()
 
-    advisor = db.get_user_by_name("导师")
-    if not advisor:
-        print("[ERROR] 导师用户不存在，请先运行 main.py 创建项目。")
-        sys.exit(1)
+        advisor = db.get_user_by_name("导师")
+        if not advisor:
+            print("[ERROR] 导师用户不存在，请先运行 main.py 创建项目。")
+            return
 
-    # ── Dispatch ──
-    if mode == "group":
-        from .group_sim import run_group_simulation
-        run_group_simulation(project_name)
-    elif mode == "private":
-        from .private_sim import run_private_simulation
-        run_private_simulation(project_name)
-    elif mode == "llm":
-        app.run(advisor)
+        # ── Mode loop ──
+        while True:
+            if had_cli_mode:
+                mode_map = {"1": "group", "2": "private", "3": "llm",
+                            "group": "group", "private": "private", "llm": "llm"}
+                mode = mode_map.get(args.mode.lower())
+                if not mode:
+                    print(f"无效模式: {args.mode}。可选: group/private/llm (或 1/2/3)")
+                    return
+                had_cli_mode = False  # Only used once
+            else:
+                mode = select_mode()
+                if mode is None:
+                    break  # Back to project selection
+
+            # ── Dispatch ──
+            if mode == "group":
+                from .group_sim import run_group_simulation
+                run_group_simulation(project_name)
+            elif mode == "private":
+                from .private_sim import run_private_simulation
+                run_private_simulation(project_name)
+            elif mode == "llm":
+                app.run(advisor,is_sim=True)
+            
+        # CLI project → no looping back
+        if had_cli_project:
+            return
 
 
 if __name__ == "__main__":

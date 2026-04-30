@@ -213,3 +213,32 @@ def summarize_conversation(messages):
 Focus on facts, decisions, and action items. Output ONLY the summary text, no JSON, no markdown."""
 
     return chat(system, msgs_text, temperature=0.3)
+
+
+def judge_knowledge_value(sender_name, content):
+    """Judge whether a single message contains factual knowledge worth storing.
+    Returns True if the message contains knowledge, False otherwise.
+    """
+    system = """You are a knowledge curator. Determine if this message contains factual knowledge worth storing in a knowledge base.
+
+Worth storing (output YES):
+- Experimental results, metrics, data points
+- Technical methods, procedures, configurations
+- Decisions, conclusions, findings
+- Concrete facts about the project
+
+NOT worth storing (output NO):
+- Greetings, chit-chat, acknowledgments
+- Pure questions without answers
+- Vague opinions, speculation
+- Command syntax (e.g. /ask, /sync)
+
+Output ONLY a single word: YES or NO."""
+
+    user = f"Sender: {sender_name}\nMessage: {content}"
+
+    try:
+        result = chat(system, user, temperature=0.1)
+        return result.strip().upper().startswith("YES")
+    except Exception:
+        return False

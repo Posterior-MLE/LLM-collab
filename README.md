@@ -35,15 +35,17 @@ llm_collab/
 │   ├── main.py          #   入口 & 模式分发
 │   ├── characters.py    #   角色定义
 │   ├── display.py       #   显示工具
-│   ├── search.py        #   联网搜索
+
 │   ├── simulation.py    #   LLM 模拟核心
-│   ├── ask.py           #   /ask 流程（知识查询→联系人→私聊）
+│
 │   ├── group_sim.py     #   群聊模拟
 │   └── private_sim.py   #   私聊模拟
 ├── database.py          # SQLite 数据层
 ├── llm_client.py        # LLM API 封装
 ├── router.py            # 消息路由
-├── rag_engine.py        # RAG 检索
+├── rag_engine.py        # RAG 检索（向量 + 图谱双模式）
+├── graph_rag.py         # GraphRAG 轻量知识图谱
+├── gui/                 # Tkinter GUI 界面
 ├── config.json          # API 配置
 └── projects/            # 项目数据库（相互隔离）
     ├── projects.json
@@ -104,7 +106,7 @@ python main.py
 | `/ask <问题>` | 全员 | 查询知识库 |
 | `/exit` | 全员 | 返回模式选择 |
 
-管理员默认为项目第一个用户（导师），可在 `project_config` 表中修改。支持配置自动 sync：每 N 条消息自动触发一次。
+管理员默认为项目第一个用户（导师），可在项目数据库的 `project_config` 表中修改。支持配置自动 sync：每 N 条消息自动触发一次（设置 `auto_sync_count`）。
 
 ### 模式 2：私聊 (`private_chat.py`)
 
@@ -150,6 +152,68 @@ python main.py
 - **路由消息**：消息不直接发人，而是经由 LLM 判断该通知谁、说什么，发送者手动确认后发出
 - **知识沉淀**：交流中的关键信息自动提取入库（`/commit`），对话可手动同步（`/sync`）
 - **RAG 问答**：提问时先检索知识库，由 LLM 综合回答；若信息不足，建议应联系谁并创建对话通道
+
+## GraphRAG 知识图谱
+
+系统支持两种 RAG 模式，通过 `/rag_mode` 切换：
+
+| 模式 | 切换命令 | 联系人推荐依据 |
+|------|----------|----------------|
+| **向量模式** (默认) | `/rag_mode vector` | LLM 根据角色描述猜测 |
+| **图谱模式** | `/rag_mode graph` | 知识图谱实体→提交者证据链 |
+
+### 图谱模式原理
+
+```
+知识提交 → LLM提取实体 → 实体→提交者映射
+                            ↓
+用户提问 → LLM提取问题实体 → 图中精确匹配 + 邻居扩展 + 社区匹配
+                            ↓
+                      排序返回联系人（附带证据）
+```
+
+每条推荐附带**证据**（如"老组员A提交过关于ResNet50的知识：实验A使用ResNet50..."），而非仅靠角色猜测。
+
+### 图谱命令（GUI 中输入）
+
+| 命令 | 说明 |
+|------|------|
+| `/rag_mode` | 查看当前 RAG 模式 |
+| `/rag_mode graph` | 切换到图谱模式 |
+| `/rag_mode vector` | 切换回向量模式 |
+| `/build_graph` | 对现有知识库全量构建图索引 + 社区检测 |
+| `/graph` | 查看图谱统计（实体数、关系边数、社区数） |
+
+### 图谱模式工作流
+
+```bash
+# 1. 在 GUI 中启动 LLM 助手模式
+python -m llm_collab.gui -p my_project -u 导师 -m llm
+
+# 2. 成员们提交知识
+/commit 实验A使用ResNet50，ImageNet准确率92.3%
+/commit 实验B使用ViT模型，CIFAR-100准确率85%
+/commit 数据处理使用PyTorch DataLoader，batch_size=64
+
+# 3. 切换到图谱模式 + 构建图索引
+/rag_mode graph
+/build_graph
+
+# 4. 查看图谱状态
+/graph
+# → 输出: 实体 12 | 关系边 8 | 社区 3
+
+# 5. 基于证据的联系人推荐
+/ask 谁了解ResNet50的实验？
+# → 推荐"导师"（附证据："实验A使用ResNet50，ImageNet准确率92.3%"）
+```
+
+### 技术实现
+
+- **实体提取**：LLM 从每条知识中提取科学实体（模型、数据集、方法、指标等）
+- **共现图**：同一知识条目中的实体两两连边，权重为共现次数
+- **社区检测**：标签传播算法（纯 Python，零依赖）将实体聚类为"专业知识领域"
+- **联系人评分**：精确实体命中 +3 分，社区核心贡献者 +2 分，图邻居扩展 +1 分
 
 ## 典型场景
 
@@ -235,10 +299,6 @@ python -m llm_collab.simulator.main     # 模块方式运行
 | 私聊 | `-m private` | 选择一名组员，LLM 扮演该角色进行 1 对 1 对话 |
 | LLM 助手 | `-m llm` | 与项目专属 AI 对话（同主系统模式 3） |
 
-### 联网搜索
-
-LLM 角色可自主判断是否需要联网搜索来获取真实信息，使模拟对话更具协作价值，而非凭空生成内容。
-
 **群聊/私聊内可用命令：**
 
 | 命令 | 说明 |
@@ -253,9 +313,9 @@ LLM 角色可自主判断是否需要联网搜索来获取真实信息，使模�
 
 - 每个项目拥有独立的 SQLite 数据库（`projects/<name>.db`）
 - 项目管理通过 `projects/projects.json` 注册表
-- 每个项目有独立的管理员（默认导师），可在 `project_config` 表修改
+- 每个项目有独立的管理员（默认导师），可在项目数据库的 `project_config` 表中修改
 - 群聊 `/sync` 仅管理员可用；私聊双方均可 `/sync`
-- 支持配置群聊自动 sync（`project_config.auto_sync_count`），0 表示禁用
+- 支持配置群聊自动 sync（项目数据库 `project_config.auto_sync_count` 字段），0 表示禁用
 
 ## 扩展用户
 

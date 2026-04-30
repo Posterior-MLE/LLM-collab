@@ -81,35 +81,3 @@ def confirm_routes(sender_name, route_ids):
         conn.close()
     return count
 
-
-def suggest_communication_channel(asker_name, question):
-    """When knowledge is missing, suggest who to contact and optionally create a conversation."""
-    asker = db.get_user_by_name(asker_name)
-    if not asker:
-        return {"error": f"User '{asker_name}' not found"}
-
-    team = db.get_users()
-    result = llm.suggest_contacts_for_missing_knowledge(question, asker_name, team)
-
-    # Auto-create a conversation with suggested contacts
-    suggested_names = [c.get("name", "") for c in result.get("suggested_contacts", [])]
-    participant_ids = []
-    for name in suggested_names:
-        u = db.get_user_by_name(name)
-        if u:
-            participant_ids.append(u[0])
-
-    conv_id = None
-    if participant_ids:
-        topic = f"Re: {question[:60]}"
-        conv_id = db.create_conversation(topic, asker[0], participant_ids)
-        # Add initial message
-        initial_msg = f"[Auto-generated channel] {asker_name} is looking for information about: {question}"
-        db.add_conversation_message(conv_id, asker[0], initial_msg)
-
-    return {
-        "analysis": result.get("suggestion", ""),
-        "suggested_contacts": result.get("suggested_contacts", []),
-        "recommended_action": result.get("recommended_action", ""),
-        "conversation_id": conv_id,
-    }

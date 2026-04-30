@@ -11,7 +11,7 @@ def print_sep(char="─", width=50):
     print(char * width)
 
 
-def run(user):
+def run(user,is_sim = False):
     """Enter LLM assistant mode."""
     user_id, user_name, user_role = user
     project_name = db.get_active_project()
@@ -52,7 +52,7 @@ def run(user):
                 if not args:
                     print("[!] 用法: /ask <问题>")
                     continue
-                cmd_ask(user_name, args)
+                cmd_ask(user_name, args,is_sim=is_sim)
 
             elif cmd == "/commit":
                 if not args:
@@ -167,10 +167,10 @@ def cmd_send(user_name, content):
         print("[!] Discarded.")
 
 
-def cmd_ask(user_name, question, chat_func=None):
+def cmd_ask(user_name, question, is_sim=None):
     """RAG query with LLM-analyzed contact suggestions.
 
-    chat_func: if provided, called as chat_func(user, recipient) to enter
+    is_sim: if provided, called as is_sim(user, recipient) to enter
     private chat instead of private_chat.run_with_recipient (used by simulator).
     """
     print_sep()
@@ -198,7 +198,7 @@ def cmd_ask(user_name, question, chat_func=None):
             if suggested:
                 names = [c.get("name", c) if isinstance(c, dict) else c for c in suggested]
                 print(f"Suggested contacts: {', '.join(names)}")
-            _enter_contact_selection(user_name, suggested, question, chat_func)
+            _enter_contact_selection(user_name, suggested, question, is_sim)
     else:
         print(result.get("message", "No results found."))
         print("\nAnalyzing who might have this information...")
@@ -208,18 +208,18 @@ def cmd_ask(user_name, question, chat_func=None):
             print(f"\n{llm_result['suggestion']}")
             contacts = llm_result.get("suggested_contacts", [])
             if contacts:
-                _enter_contact_selection(user_name, contacts, question, chat_func)
+                _enter_contact_selection(user_name, contacts, question, is_sim)
             else:
                 print("No relevant contacts identified.")
         except Exception as e:
             print(f"[ERROR] {e}")
 
 
-def _enter_contact_selection(current_user_name, contacts, question, chat_func=None):
+def _enter_contact_selection(current_user_name, contacts, question, is_sim=None):
     """Show LLM-analyzed contact list. User picks one → private chat → return to list.
     Already-contacted people are marked with [已联系].
 
-    chat_func: if provided, called as chat_func(user, recipient) to enter
+    is_sim: if provided, called as is_sim(user, recipient) to enter
     private chat instead of private_chat.run_with_recipient (used by simulator).
     """
     current_user = db.get_user_by_name(current_user_name)
@@ -269,8 +269,9 @@ def _enter_contact_selection(current_user_name, contacts, question, chat_func=No
             if 0 <= idx < len(valid):
                 c, recipient = valid[idx]
                 print(f"\n进入与 {c['name']} 的私聊...")
-                if chat_func:
-                    chat_func(current_user, recipient)
+                if is_sim:
+                    from simulator.private_sim import sim_private_chat
+                    sim_private_chat(current_user, recipient)
                 else:
                     private_chat.run_with_recipient(current_user, recipient)
                 contacted.add(c["name"])
