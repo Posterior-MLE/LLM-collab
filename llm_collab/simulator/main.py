@@ -111,9 +111,16 @@ def main():
         db.seed_users()
         db.init_project_config()
 
+        # Init agent executor workspace
+        from .agent_executor import get_executor
+        workspace_base = os.path.join(os.path.dirname(os.path.dirname(__file__)), "projects", project_name)
+        get_executor().set_workspace(workspace_base)
+
         advisor = db.get_user_by_name("导师")
         if not advisor:
             print("[ERROR] 导师用户不存在，请先运行 main.py 创建项目。")
+            from .agent_executor import cleanup_executor
+            cleanup_executor()
             return
 
         # ── Mode loop ──
@@ -124,6 +131,8 @@ def main():
                 mode = mode_map.get(args.mode.lower())
                 if not mode:
                     print(f"无效模式: {args.mode}。可选: group/private/llm (或 1/2/3)")
+                    from .agent_executor import cleanup_executor
+                    cleanup_executor()
                     return
                 had_cli_mode = False  # Only used once
             else:
@@ -143,7 +152,12 @@ def main():
             
         # CLI project → no looping back
         if had_cli_project:
+            from .agent_executor import cleanup_executor
+            cleanup_executor()
             return
+
+    from .agent_executor import cleanup_executor
+    cleanup_executor()
 
 
 if __name__ == "__main__":

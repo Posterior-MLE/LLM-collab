@@ -11,5 +11,9 @@
     },
     "database": {
         "path": "collab.db"
+    },
+    "opencode": {
+        "base_url": "http://127.0.0.1:4096",
+        "api_key": "open"
     }
 }

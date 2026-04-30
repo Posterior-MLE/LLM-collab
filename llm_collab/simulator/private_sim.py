@@ -6,7 +6,8 @@ import rag_engine as rag
 
 from .characters import OTHER_MEMBERS, CHARACTERS
 from .display import print_bubble
-from .simulation import simulate_single_response
+from .simulation import simulate_single_response, generate_agent_report
+from .agent_executor import get_executor
 
 # Lazy import to avoid circular dependency
 _sync_session = None
@@ -138,6 +139,37 @@ def run_private_simulation(project_name):
                         print(f"    [已自动存入知识库: {knowledge[:60]}...]")
                     except Exception as e:
                         print(f"    [知识存储失败: {e}]")
+
+            agent_task = response.get("agent_task")
+            if agent_task and isinstance(agent_task, dict):
+                task_desc = agent_task.get("task", "")
+                if task_desc:
+                    print(f"\n  [{char_name} 正在执行任务: {task_desc[:60]}...]")
+                    try:
+                        task_result = get_executor().execute_task(char_name, task_desc)
+                    except Exception as e:
+                        task_result = f"[Agent 执行失败: {e}]"
+
+                    try:
+                        persona = CHARACTERS[char_name]["persona"]
+                        report = generate_agent_report(char_name, persona, task_desc, task_result)
+                    except Exception:
+                        report = {"name": char_name, "message": f"任务执行完成。\n\n{task_result[:500]}", "knowledge": None}
+
+                    report_msg = report.get("message", "")
+                    if report_msg:
+                        db.add_conversation_message(conv_id, recipient[0], report_msg)
+                        history.append({"name": char_name, "message": report_msg})
+                        print_bubble(char_name, report_msg)
+
+                        report_knowledge = report.get("knowledge")
+                        if report_knowledge and isinstance(report_knowledge, str) and report_knowledge.strip():
+                            try:
+                                from rag_engine import store_knowledge
+                                store_knowledge(report_knowledge, char_name, source_type="message")
+                                print(f"    [已自动存入知识库: {report_knowledge[:60]}...]")
+                            except Exception as e:
+                                print(f"    [知识存储失败: {e}]")
         else:
             print(f"  ({char_name}没有回复)")
 
@@ -247,5 +279,36 @@ def sim_private_chat(user, recipient):
                         print(f"    [已自动存入知识库: {knowledge[:60]}...]")
                     except Exception as e:
                         print(f"    [知识存储失败: {e}]")
+
+            agent_task = response.get("agent_task")
+            if agent_task and isinstance(agent_task, dict):
+                task_desc = agent_task.get("task", "")
+                if task_desc:
+                    print(f"\n  [{char_name} 正在执行任务: {task_desc[:60]}...]")
+                    try:
+                        task_result = get_executor().execute_task(char_name, task_desc)
+                    except Exception as e:
+                        task_result = f"[Agent 执行失败: {e}]"
+
+                    try:
+                        persona = CHARACTERS[char_name]["persona"]
+                        report = generate_agent_report(char_name, persona, task_desc, task_result)
+                    except Exception:
+                        report = {"name": char_name, "message": f"任务执行完成。\n\n{task_result[:500]}", "knowledge": None}
+
+                    report_msg = report.get("message", "")
+                    if report_msg:
+                        db.add_conversation_message(conv_id, recipient[0], report_msg)
+                        history.append({"name": char_name, "message": report_msg})
+                        print_bubble(char_name, report_msg)
+
+                        report_knowledge = report.get("knowledge")
+                        if report_knowledge and isinstance(report_knowledge, str) and report_knowledge.strip():
+                            try:
+                                from rag_engine import store_knowledge
+                                store_knowledge(report_knowledge, char_name, source_type="message")
+                                print(f"    [已自动存入知识库: {report_knowledge[:60]}...]")
+                            except Exception as e:
+                                print(f"    [知识存储失败: {e}]")
         else:
             print(f"  ({char_name}没有回复)")

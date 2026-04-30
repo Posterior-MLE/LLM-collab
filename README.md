@@ -37,7 +37,7 @@ llm_collab/
 │   ├── display.py       #   显示工具
 
 │   ├── simulation.py    #   LLM 模拟核心
-│
+│   ├── agent_executor.py #   Agent 执行器（OpenCode SDK）
 │   ├── group_sim.py     #   群聊模拟
 │   └── private_sim.py   #   私聊模拟
 ├── database.py          # SQLite 数据层
@@ -90,6 +90,21 @@ python main.py
 ```
 
 支持任意 OpenAI 兼容接口，切换 provider 只需修改 `base_url` 和 `model`。
+
+### OpenCode Agent 配置
+
+Simulator 中的虚拟组员通过 OpenCode SDK 获得真正的编程/实验执行能力。需要在 `config.json` 中配置：
+
+```json
+{
+    "opencode": {
+        "base_url": "http://127.0.0.1:4096",
+        "api_key": "open"
+    }
+}
+```
+
+OpenCode 服务需在后台运行。每个模拟角色拥有独立的工作空间（`projects/<project>/workspaces/<角色名>/`）和独立的 Agent Session。
 
 ## 三种交流模式
 
@@ -280,7 +295,22 @@ Suggested contacts:
   摘要: 实验A测试准确率92.3%，团队确认结果并计划分享详细数据...
 ```
 
-## 虚拟实验室 (`simulator.py`)
+**场景六：模拟组员通过 Agent 执行编程任务**
+
+```
+[导师]> 帮我写一个 PyTorch 训练 MNIST 的脚本并运行
+
+[老组员A]> 我来写这个训练脚本，稍等。
+
+  [老组员A 正在执行任务: 编写PyTorch训练MNIST的脚本并运行...]
+
+[老组员A]> 导师，脚本写好了并成功运行。使用了两层卷积网络，
+  batch_size=64，训练5个epoch后测试准确率达到98.7%。
+  代码和训练日志已保存在工作目录中。
+    [已自动存入知识库: PyTorch MNIST训练脚本，两层卷积网络，5 epoch准确率98.7%...]
+```
+
+## 虚拟实验室 (`simulator/`)
 
 独立于主系统的 LLM 角色扮演模拟环境。你固定扮演**导师**，其余三人（老组员A/B、新组员C）由 LLM 角色扮演。支持三种交流模式。
 
@@ -290,6 +320,27 @@ python simulator.py -p my_project       # 指定项目，交互选模式
 python simulator.py -p my_project -m group  # 直接进入群聊模式
 python -m llm_collab.simulator.main     # 模块方式运行
 ```
+
+### Agent 能力
+
+虚拟组员具备通过 OpenCode Agent 实际执行编程/实验任务的能力。当导师要求执行编程、实验、数据分析、文件操作或联网搜索时，LLM 扮演的角色会自动设置 `agent_task`，由后台 Agent 实际执行，完成后角色以自己身份汇报结果。
+
+**工作流程**:
+```
+导师发言 → 角色回复过渡语（"我来跑这个实验"）
+         → Agent 后台执行任务（OpenCode SDK）
+         → 角色以自己身份汇报真实结果
+```
+
+**工作空间隔离**:
+```
+projects/<project>/workspaces/
+├── 老组员A/    ← 独立文件空间 + 独立 Agent Session
+├── 老组员B/
+└── 新组员C/
+```
+
+每个角色拥有独立的 workspace 和 Agent 上下文；群聊历史通过 prompt 共享。
 
 ### 三种模拟模式
 

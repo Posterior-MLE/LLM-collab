@@ -3,9 +3,10 @@
 import database as db
 import llm_chat as app
 
-from .characters import OTHER_MEMBERS
+from .characters import OTHER_MEMBERS, CHARACTERS
 from .display import print_bubble
-from .simulation import simulate_responses
+from .simulation import simulate_responses, generate_agent_report
+from .agent_executor import get_executor
 
 # Will be imported from main to avoid circular import
 _sync_session = None
@@ -188,6 +189,40 @@ def run_group_simulation(project_name):
                     print(f"    [已自动存入知识库: {knowledge[:60]}...]")
                 except Exception as e:
                     print(f"    [知识存储失败: {e}]")
+
+            agent_task = r.get("agent_task")
+            if agent_task and isinstance(agent_task, dict):
+                task_desc = agent_task.get("task", "")
+                if task_desc:
+                    print(f"\n  [{name} 正在执行任务: {task_desc[:60]}...]")
+                    try:
+                        task_result = get_executor().execute_task(name, task_desc)
+                    except Exception as e:
+                        task_result = f"[Agent 执行失败: {e}]"
+
+                    try:
+                        persona = CHARACTERS[name]["persona"]
+                        report = generate_agent_report(name, persona, task_desc, task_result)
+                    except Exception:
+                        report = {"name": name, "message": f"任务执行完成。\n\n{task_result[:500]}", "knowledge": None}
+
+                    report_msg = report.get("message", "")
+                    if report_msg:
+                        user = db.get_user_by_name(name)
+                        if user:
+                            db.add_conversation_message(conv_id, user[0], report_msg)
+                        history.append({"name": name, "message": report_msg})
+                        print_bubble(name, report_msg)
+                        line_count += 1
+
+                        report_knowledge = report.get("knowledge")
+                        if report_knowledge and isinstance(report_knowledge, str) and report_knowledge.strip():
+                            try:
+                                from rag_engine import store_knowledge
+                                store_knowledge(report_knowledge, name, source_type="message")
+                                print(f"    [已自动存入知识库: {report_knowledge[:60]}...]")
+                            except Exception as e:
+                                print(f"    [知识存储失败: {e}]")
 
         if line_count > 0 and line_count % 15 == 0:
             print(f"\n  [提示] 对话已进行 {line_count} 轮，输入 /sync 可同步至知识库。")

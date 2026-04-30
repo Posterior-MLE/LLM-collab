@@ -28,8 +28,12 @@ def simulate_responses(history, advisor_message):
 
 另外，如果某条回复中包含值得记录的事实信息（如实验数据、结论、进展、决策等），请在 "knowledge" 字段中提取一句简洁的知识摘要；否则设为 null。
 
+重要：你扮演的角色具备真正的编程和实验执行能力。如果导师要求执行编程任务、实验、数据分析、文件操作或联网搜索等，你应该设置 agent_task 字段来描述具体任务，message 作为执行前的过渡语（如"我来做这个..."）。不需要执行任务时 agent_task 设为 null。
+
 输出纯 JSON 数组：
-[{{"name": "老组员A", "message": "...", "knowledge": "事实摘要或null"}}, ...]
+[{{"name": "老组员A", "message": "...", "knowledge": "事实摘要或null", "agent_task": null}}, ...]
+如果收到编程/实验任务，agent_task 示例：
+[{{"name": "老组员A", "message": "我来写这个训练脚本", "knowledge": null, "agent_task": {{"task": "编写PyTorch训练MNIST的脚本并运行"}}}}]
 如果没有成员需要回复，输出空数组 []。"""
 
     user = f"""对话历史：
@@ -67,16 +71,19 @@ def simulate_single_response(character_name, persona, history, user_message):
 {persona}
 
 规则：
-1. 根据对话历史，以 {character_name} 的身份自然地回复导师的私聊
+1. 这是 1对1 私聊，导师的每句话都是对你说的，你必须回复
 2. 回复应符合人设，语气自然，像真实的 1对1 私聊对话
 3. 用中文回复
-4. 如果当前情境下该角色不适合回复（如导师没有在对他说话），输出 {{"skip": true}}
 
 如果回复中包含值得记录的事实信息（如实验数据、结论、进展、决策等），请在 "knowledge" 字段中提取一句简洁的知识摘要；否则设为 null。
 
-输出纯 JSON：
-{{"name": "{character_name}", "message": "...", "knowledge": "事实摘要或null"}}
-如果不适合回复，输出 {{"skip": true}}。"""
+重要：你扮演的角色具备真正的编程和实验执行能力。如果导师要求执行编程任务、实验、数据分析、文件操作或联网搜索等，你应该设置 agent_task 字段来描述具体任务，message 作为执行前的过渡语（如"我来处理这个..."）。不需要执行任务时 agent_task 设为 null。
+
+输出纯 JSON，不要包含其他文字：
+{{"name": "{character_name}", "message": "你的回复内容", "knowledge": null, "agent_task": null}}
+
+如果收到编程/实验任务，agent_task 字段示例：
+{{"name": "{character_name}", "message": "我来跑一下这个实验", "knowledge": null, "agent_task": {{"task": "具体的编程/实验任务描述"}}}}"""
 
     user = f"""对话历史：
 {history_text if history_text else '(这是对话的开始)'}
@@ -93,9 +100,47 @@ def simulate_single_response(character_name, persona, history, user_message):
         result = "\n".join(lines[1:-1]) if lines[-1].strip() == "```" else "\n".join(lines[1:])
     try:
         response = json.loads(result)
-        if response.get("skip"):
-            return None
         return response
     except json.JSONDecodeError:
         print(f"\n[WARN] LLM returned invalid JSON, raw: {result[:200]}...")
     return None
+
+
+def generate_agent_report(character_name, persona, task, result):
+    """After an agent executes a task, generate a report in the character's voice."""
+    system = f"""你是 {character_name}，刚刚完成了一项编程/实验任务。请以你的身份和语气向导师汇报执行结果。
+
+你的角色设定：
+{persona}
+
+规则：
+1. 用中文，以第一人称汇报
+2. 语气符合你的人设
+3. 如果执行成功，提取关键结果和数据
+4. 如果失败，诚实说明原因
+5. 如果有值得记录的事实信息，在 knowledge 字段提取摘要，否则设为 null
+
+输出纯 JSON：
+{{"name": "{character_name}", "message": "汇报内容", "knowledge": null}}"""
+
+    user = f"你执行的任务：{task}\n\n执行结果：\n{result[:3000]}"
+
+    try:
+        raw = llm.chat(system, user, temperature=0.7)
+        raw = raw.strip()
+        if raw.startswith("```"):
+            lines = raw.split("\n")
+            raw = "\n".join(lines[1:-1]) if lines[-1].strip() == "```" else "\n".join(lines[1:])
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        return {
+            "name": character_name,
+            "message": f"任务执行完成。\n\n{result[:500]}",
+            "knowledge": None,
+        }
+    except Exception:
+        return {
+            "name": character_name,
+            "message": f"任务执行完成。\n\n{result[:500]}",
+            "knowledge": None,
+        }
