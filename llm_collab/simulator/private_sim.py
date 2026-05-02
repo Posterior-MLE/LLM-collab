@@ -67,6 +67,18 @@ def run_private_simulation(project_name):
             history.append({"name": m[3], "message": m[1]})
         print()
 
+    # Build LLM context from both group chat and private chat
+    group_cid = db.get_or_create_group_chat(db._active_project)
+    group_msgs = db.get_conversation_messages(group_cid)
+    seen = set()
+    merged = []
+    for m in group_msgs + msgs:
+        if m[0] not in seen:
+            seen.add(m[0])
+            merged.append(m)
+    merged.sort(key=lambda m: m[2])
+    llm_context = [{"name": m[3], "message": m[1]} for m in merged]
+
     while True:
         try:
             raw = input("你 > ").strip()
@@ -119,7 +131,7 @@ def run_private_simulation(project_name):
         # Generate LLM response
         print(f"  ({char_name}正在输入...)")
         try:
-            response = simulate_single_response(char_name, char_info["persona"], history, raw)
+            response = simulate_single_response(char_name, char_info["persona"], llm_context, raw)
         except Exception as e:
             print(f"\n[ERROR] LLM 调用失败: {e}")
             continue
@@ -202,6 +214,18 @@ def sim_private_chat(user, recipient):
             history.append({"name": m[3], "message": m[1]})
         print()
 
+    # Build LLM context from both group chat and private chat
+    group_cid = db.get_or_create_group_chat(db._active_project)
+    group_msgs = db.get_conversation_messages(group_cid)
+    seen = set()
+    merged = []
+    for m in group_msgs + msgs:
+        if m[0] not in seen:
+            seen.add(m[0])
+            merged.append(m)
+    merged.sort(key=lambda m: m[2])
+    llm_context = [{"name": m[3], "message": m[1]} for m in merged]
+
     while True:
         try:
             raw = input("你 > ").strip()
@@ -259,7 +283,7 @@ def sim_private_chat(user, recipient):
         # ── LLM response ──
         print(f"  ({char_name}正在输入...)")
         try:
-            response = simulate_single_response(char_name, char_info["persona"], history, raw)
+            response = simulate_single_response(char_name, char_info["persona"], llm_context, raw)
         except Exception as e:
             print(f"\n[ERROR] LLM 调用失败: {e}")
             continue

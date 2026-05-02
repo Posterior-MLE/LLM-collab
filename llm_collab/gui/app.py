@@ -340,10 +340,20 @@ class App:
             return
         if conv_id == self.current_conv_id:
             return
+
+        was_sim = self.sim_mode
         self.current_conv_id = conv_id
         self.sim_mode = conv_id in self._sim_conv_ids
         ct = db.get_conversation_chat_type(conv_id) or "private"
         self.chat_type = ct
+
+        # Inherit sim_mode when creating a new private chat from sim context
+        # (the "+私聊" button creates an empty conversation not yet in _sim_conv_ids)
+        if was_sim and ct == "private" and not self.sim_mode:
+            msg_count = db.get_conversation_message_count(conv_id)
+            if msg_count == 0:
+                self.sim_mode = True
+                self._sim_conv_ids.add(conv_id)
 
         # For private chats, figure out the recipient
         if ct == "private":
@@ -482,78 +492,107 @@ class App:
         history = [{"name": m[3], "message": m[1]} for m in msgs]
         last_content = msgs[-1][1] if msgs else ""
 
-        def run_full_sim(history, last_content):
-            responses = simulate_responses(history, last_content)
-            items = []
+        # ── Stage 1: LLM call → display messages immediately ──
+        def stage1():
+            return simulate_responses(history, last_content)
+
+        def stage1_done(responses):
+            self.chat_view.hide_thinking()
+            import rag_engine as rag
+
+            agent_tasks = []  # (name, task_desc, persona)
             for r in responses:
                 name = r.get("name", "")
                 msg = r.get("message", "")
                 if not name or not msg:
                     continue
-                items.append({"type": "message", "name": name, "message": msg,
-                              "knowledge": r.get("knowledge")})
 
-                agent_task = r.get("agent_task")
-                if agent_task and isinstance(agent_task, dict):
-                    task_desc = agent_task.get("task", "")
-                    if task_desc:
-                        items.append({"type": "status", "message":
-                                      f"{name} 正在执行任务: {task_desc[:60]}..."})
-                        try:
-                            task_result = get_executor().execute_task(name, task_desc)
-                        except Exception as e:
-                            task_result = f"[Agent 执行失败: {e}]"
-
-                        persona = CHARACTERS.get(name, {}).get("persona", "")
-                        try:
-                            report = generate_agent_report(name, persona, task_desc, task_result)
-                        except Exception:
-                            report = {"name": name, "message":
-                                      f"任务执行完成。\n\n{task_result[:500]}", "knowledge": None}
-
-                        report_msg = report.get("message", "")
-                        if report_msg:
-                            items.append({"type": "report", "name": name,
-                                          "message": report_msg,
-                                          "knowledge": report.get("knowledge")})
-            return items
-
-        def on_done(items):
-            self.chat_view.hide_thinking()
-            import rag_engine as rag
-            for item in items:
-                tp = item.get("type")
-                if tp == "status":
-                    self._save_and_show(item["message"])
-                    continue
-                name = item.get("name", "")
-                msg = item.get("message", "")
-                if not name or not msg:
-                    continue
                 user = db.get_user_by_name(name)
                 if user:
                     db.add_conversation_message(conv_id, user[0], msg)
                 self.chat_view.add_message(name, msg, is_self=False)
 
-                knowledge = item.get("knowledge")
+                knowledge = r.get("knowledge")
                 if knowledge and isinstance(knowledge, str) and knowledge.strip():
                     try:
                         rag.store_knowledge(knowledge, name, source_type="message")
                         self._save_and_show(f"[已自动存入知识库: {knowledge[:60]}...]")
                     except Exception as e:
                         self._save_and_show(f"[知识存储失败: {e}]")
+
+                agent_task = r.get("agent_task")
+                if agent_task and isinstance(agent_task, dict):
+                    task_desc = agent_task.get("task", "")
+                    if task_desc:
+                        persona = CHARACTERS.get(name, {}).get("persona", "")
+                        agent_tasks.append((name, task_desc, persona))
+                        self._save_and_show(f"{name} 正在执行任务: {task_desc[:60]}...")
+
+            if agent_tasks:
+                self.chat_view.show_thinking("Agent执行")
+                run_in_thread(
+                    stage2, args=(agent_tasks,),
+                    on_done=stage2_done, on_error=stage2_error, root=self.root,
+                )
+            else:
+                self.input_bar.enable()
+                self.input_bar.focus()
+
+        # ── Stage 2: Agent execution → display reports ──
+        def stage2(agent_tasks):
+            results = []
+            for name, task_desc, persona in agent_tasks:
+                try:
+                    task_result = get_executor().execute_task(name, task_desc)
+                except Exception as e:
+                    task_result = f"[Agent 执行失败: {e}]"
+
+                try:
+                    report = generate_agent_report(name, persona, task_desc, task_result)
+                except Exception:
+                    report = {"name": name, "message": f"任务执行完成。\n\n{task_result[:500]}", "knowledge": None}
+
+                results.append((name, report))
+            return results
+
+        def stage2_done(results):
+            self.chat_view.hide_thinking()
+            import rag_engine as rag
+
+            for name, report in results:
+                report_msg = report.get("message", "")
+                if report_msg:
+                    user = db.get_user_by_name(name)
+                    if user:
+                        db.add_conversation_message(conv_id, user[0], report_msg)
+                    self.chat_view.add_message(name, report_msg, is_self=False)
+
+                    knowledge = report.get("knowledge")
+                    if knowledge and isinstance(knowledge, str) and knowledge.strip():
+                        try:
+                            rag.store_knowledge(knowledge, name, source_type="message")
+                            self._save_and_show(f"[已自动存入知识库: {knowledge[:60]}...]")
+                        except Exception as e:
+                            self._save_and_show(f"[知识存储失败: {e}]")
+
             self.input_bar.enable()
             self.input_bar.focus()
 
-        def on_error(exc):
+        def stage1_error(exc):
             self.chat_view.hide_thinking()
             self._save_and_show(f"[ERROR] LLM 调用失败: {exc}")
             self.input_bar.enable()
             self.input_bar.focus()
 
+        def stage2_error(exc):
+            self.chat_view.hide_thinking()
+            self._save_and_show(f"[ERROR] Agent 执行失败: {exc}")
+            self.input_bar.enable()
+            self.input_bar.focus()
+
         run_in_thread(
-            run_full_sim, args=(history, last_content),
-            on_done=on_done, on_error=on_error, root=self.root,
+            stage1,
+            on_done=stage1_done, on_error=stage1_error, root=self.root,
         )
 
     def _trigger_private_sim(self):
@@ -576,78 +615,112 @@ class App:
         conv_id = self.current_conv_id
         recipient_id = self.recipient[0]
         persona = char_info["persona"]
-        msgs = db.get_conversation_messages(conv_id)
-        history = [{"name": m[3], "message": m[1]} for m in msgs]
-        last_content = msgs[-1][1] if msgs else ""
 
-        def run_full_sim(char_name, persona, history, last_content):
-            response = simulate_single_response(char_name, persona, history, last_content)
-            items = []
-            if not response:
-                return items
-            msg = response.get("message", "")
-            if msg:
-                items.append({"type": "message", "name": char_name, "message": msg,
-                              "knowledge": response.get("knowledge")})
+        # Build history from both group chat (shared context) and private chat
+        private_msgs = db.get_conversation_messages(conv_id)
+        group_cid = db.get_or_create_group_chat(self.current_project)
+        group_msgs = db.get_conversation_messages(group_cid)
+        # Merge, dedupe by message id, sort by timestamp
+        seen = set()
+        merged = []
+        for m in group_msgs + private_msgs:
+            if m[0] not in seen:
+                seen.add(m[0])
+                merged.append(m)
+        merged.sort(key=lambda m: m[2])  # sort by created_at
+        history = [{"name": m[3], "message": m[1]} for m in merged]
+        last_content = private_msgs[-1][1] if private_msgs else ""
 
-            agent_task = response.get("agent_task")
-            if agent_task and isinstance(agent_task, dict):
-                task_desc = agent_task.get("task", "")
-                if task_desc:
-                    items.append({"type": "status", "message":
-                                  f"{char_name} 正在执行任务: {task_desc[:60]}..."})
-                    try:
-                        task_result = get_executor().execute_task(char_name, task_desc)
-                    except Exception as e:
-                        task_result = f"[Agent 执行失败: {e}]"
+        # ── Stage 1: LLM call → display message immediately ──
+        def stage1():
+            return simulate_single_response(char_name, persona, history, last_content)
 
-                    try:
-                        report = generate_agent_report(char_name, persona, task_desc, task_result)
-                    except Exception:
-                        report = {"name": char_name, "message":
-                                  f"任务执行完成。\n\n{task_result[:500]}", "knowledge": None}
-
-                    report_msg = report.get("message", "")
-                    if report_msg:
-                        items.append({"type": "report", "name": char_name,
-                                      "message": report_msg,
-                                      "knowledge": report.get("knowledge")})
-            return items
-
-        def on_done(items):
+        def stage1_done(response):
             self.chat_view.hide_thinking()
             import rag_engine as rag
-            for item in items:
-                tp = item.get("type")
-                if tp == "status":
-                    self._save_and_show(item["message"])
-                    continue
-                name = item.get("name", "")
-                msg = item.get("message", "")
-                if not name or not msg:
-                    continue
-                db.add_conversation_message(conv_id, recipient_id, msg)
-                self.chat_view.add_message(name, msg, is_self=False)
 
-                knowledge = item.get("knowledge")
+            if not response:
+                self.input_bar.enable()
+                self.input_bar.focus()
+                return
+
+            msg = response.get("message", "")
+            if msg:
+                db.add_conversation_message(conv_id, recipient_id, msg)
+                self.chat_view.add_message(char_name, msg, is_self=False)
+
+                knowledge = response.get("knowledge")
                 if knowledge and isinstance(knowledge, str) and knowledge.strip():
                     try:
                         rag.store_knowledge(knowledge, char_name, source_type="message")
                         self._save_and_show(f"[已自动存入知识库: {knowledge[:60]}...]")
                     except Exception as e:
                         self._save_and_show(f"[知识存储失败: {e}]")
+
+            agent_task = response.get("agent_task")
+            if agent_task and isinstance(agent_task, dict):
+                task_desc = agent_task.get("task", "")
+                if task_desc:
+                    self._save_and_show(f"{char_name} 正在执行任务: {task_desc[:60]}...")
+                    self.chat_view.show_thinking("Agent执行")
+                    run_in_thread(
+                        stage2, args=(char_name, persona, task_desc),
+                        on_done=stage2_done, on_error=stage2_error, root=self.root,
+                    )
+                    return  # stage2 will re-enable input
+
             self.input_bar.enable()
             self.input_bar.focus()
 
-        def on_error(exc):
+        # ── Stage 2: Agent execution → display report ──
+        def stage2(char_name, persona, task_desc):
+            try:
+                task_result = get_executor().execute_task(char_name, task_desc)
+            except Exception as e:
+                task_result = f"[Agent 执行失败: {e}]"
+
+            try:
+                report = generate_agent_report(char_name, persona, task_desc, task_result)
+            except Exception:
+                report = {"name": char_name, "message": f"任务执行完成。\n\n{task_result[:500]}", "knowledge": None}
+
+            return report
+
+        def stage2_done(report):
+            self.chat_view.hide_thinking()
+            import rag_engine as rag
+
+            report_msg = report.get("message", "")
+            if report_msg:
+                db.add_conversation_message(conv_id, recipient_id, report_msg)
+                self.chat_view.add_message(char_name, report_msg, is_self=False)
+
+                knowledge = report.get("knowledge")
+                if knowledge and isinstance(knowledge, str) and knowledge.strip():
+                    try:
+                        rag.store_knowledge(knowledge, char_name, source_type="message")
+                        self._save_and_show(f"[已自动存入知识库: {knowledge[:60]}...]")
+                    except Exception as e:
+                        self._save_and_show(f"[知识存储失败: {e}]")
+
+            self.input_bar.enable()
+            self.input_bar.focus()
+
+        def stage1_error(exc):
             self.chat_view.hide_thinking()
             self._save_and_show(f"[ERROR] LLM 调用失败: {exc}")
             self.input_bar.enable()
             self.input_bar.focus()
 
+        def stage2_error(exc):
+            self.chat_view.hide_thinking()
+            self._save_and_show(f"[ERROR] Agent 执行失败: {exc}")
+            self.input_bar.enable()
+            self.input_bar.focus()
+
         run_in_thread(
-            run_full_sim, args=(char_name, persona, history, last_content),
-            on_done=on_done, on_error=on_error, root=self.root,
+            stage1,
+            on_done=stage1_done, on_error=stage1_error, root=self.root,
         )
 
     # ── Slash commands ──
@@ -795,8 +868,10 @@ class App:
         self.current_conv_id = cid
         self.chat_type = "private"
         self.recipient = recipient
-        self.sim_mode = False
-        self._sim_conv_ids.discard(cid)
+        # Keep sim_mode from parent conversation so clicking a contact
+        # from simulator group chat opens a simulator private chat
+        if self.sim_mode:
+            self._sim_conv_ids.add(cid)
         self._load_current_conversation()
         self.conv_panel.refresh(self.current_user[0])
 

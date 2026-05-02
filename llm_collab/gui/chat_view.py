@@ -169,12 +169,11 @@ class ChatView(tk.Frame):
         self._scroll_bottom()
 
     def add_system_message(self, text):
-        label = tk.Label(
+        label = _SelectableText(
             self.scroll_frame, text=text,
             font=("Microsoft YaHei", 9, "italic"),
             fg="#999999", bg="#F5F5F5",
-            wraplength=500, justify="left",
-            padx=8, pady=4,
+            width=500,
         )
         label.pack(anchor="center", padx=12, pady=2)
         self._scroll_bottom()
@@ -241,12 +240,11 @@ class _BubbleFrame(tk.Frame):
             highlightcolor=hlbg,
         )
 
-        msg_label = tk.Label(
+        msg_label = _SelectableText(
             bubble, text=content,
             font=("Microsoft YaHei", 10),
             bg=bubble_bg, fg="#222222",
-            wraplength=max_width, justify="left",
-            padx=12, pady=8,
+            width=max_width,
         )
         msg_label.pack()
 
@@ -348,3 +346,41 @@ class _ContactBubble(tk.Frame):
 
     def _on_leave(self, card):
         card.configure(highlightbackground=CONTACT_BORDER, highlightthickness=1)
+
+
+# ── Selectable text (read-only Text styled as Label) ──
+
+class _SelectableText(tk.Text):
+    """A read-only Text widget that looks like a Label but allows text selection."""
+
+    def __init__(self, parent, text="", font=None, fg="#222222", bg="#FFFFFF", width=420):
+        char_width = max(width // 7, 20)
+        super().__init__(
+            parent,
+            font=font,
+            fg=fg, bg=bg,
+            wrap="word",
+            width=char_width,
+            borderwidth=0,
+            highlightthickness=0,
+            relief="flat",
+            padx=12, pady=8,
+            cursor="xterm",
+            height=1,
+            selectbackground="#B0D4F0",
+            selectforeground="#222222",
+        )
+        self.bind("<Button-1>", lambda e: self.focus_set())
+        self.insert("1.0", text)
+        self.configure(state="disabled")
+        self._auto_height()
+
+    def _auto_height(self):
+        text = self.get("1.0", "end-1c")
+        char_width = max(int(self.cget("width")), 1)
+        lines = 0
+        for line in text.split("\n"):
+            # CJK chars ~2x width of ASCII; average ~1.5
+            visual_len = sum(2 if ord(c) > 0x2000 else 1 for c in line)
+            lines += max(1, -(-visual_len // char_width))  # ceil division
+        self.configure(height=max(lines, 1))
