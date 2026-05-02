@@ -169,6 +169,8 @@ def run_group_simulation(project_name):
             print(f"\n[ERROR] LLM 调用失败: {e}")
             continue
 
+        # Display messages first, collect agent tasks
+        agent_tasks = []
         for r in responses:
             name = r.get("name", "")
             msg = r.get("message", "")
@@ -194,24 +196,36 @@ def run_group_simulation(project_name):
             if agent_task and isinstance(agent_task, dict):
                 task_desc = agent_task.get("task", "")
                 if task_desc:
-                    print(f"\n  [{name} 正在执行任务: {task_desc[:60]}...]")
-                    try:
-                        task_result = get_executor().execute_task(name, task_desc)
-                    except Exception as e:
-                        task_result = f"[Agent 执行失败: {e}]"
+                    persona = CHARACTERS[name]["persona"]
+                    agent_tasks.append((name, task_desc, persona))
+                    print(f"  [{name} 正在执行任务: {task_desc}]")
 
-                    try:
-                        persona = CHARACTERS[name]["persona"]
-                        report = generate_agent_report(name, persona, task_desc, task_result)
-                    except Exception:
-                        report = {"name": name, "message": f"任务执行完成。\n\n{task_result[:500]}", "knowledge": None}
+        # ── Parallel agent execution ──
+        if agent_tasks:
+            from concurrent.futures import ThreadPoolExecutor, as_completed
 
+            def run_one(name, task_desc, persona):
+                try:
+                    task_result = get_executor().execute_task(name, task_desc)
+                except Exception as e:
+                    task_result = f"[Agent 执行失败: {e}]"
+                try:
+                    report = generate_agent_report(name, persona, task_desc, task_result, context=history)
+                except Exception:
+                    report = {"name": name, "message": f"任务执行完成。\n\n{task_result[:500]}", "knowledge": None}
+                return name, report
+
+            with ThreadPoolExecutor(max_workers=len(agent_tasks)) as executor:
+                futures = {executor.submit(run_one, name, td, p): name for name, td, p in agent_tasks}
+                for future in as_completed(futures):
+                    name, report = future.result()
                     report_msg = report.get("message", "")
                     if report_msg:
                         user = db.get_user_by_name(name)
                         if user:
                             db.add_conversation_message(conv_id, user[0], report_msg)
                         history.append({"name": name, "message": report_msg})
+                        print(f"\n  [{name} 执行完成]")
                         print_bubble(name, report_msg)
                         line_count += 1
 

@@ -164,10 +164,15 @@ def _sync_vector(conv, user):
 
 
 def _sync_graph(conversation_id, user):
-    """Per-message sync: judge each unsynced message, store original if it contains knowledge."""
+    """Per-message sync: judge each unsynced message with conversation context,
+    store the original text if it contains knowledge."""
     msgs = db.get_unsynced_conversation_messages(conversation_id)
     if not msgs:
         return {"message": "No new messages to sync."}
+
+    # Build context: all messages in this conversation, for disambiguation
+    all_msgs = db.get_conversation_messages(conversation_id)
+    full_context = [{"name": m[3], "message": m[1]} for m in (all_msgs or [])]
 
     stored = 0
     skipped = 0
@@ -175,7 +180,7 @@ def _sync_graph(conversation_id, user):
 
     for msg_id, content, sender_id, sender_name in msgs:
         try:
-            if llm.judge_knowledge_value(sender_name, content):
+            if llm.judge_knowledge_value(sender_name, content, context=full_context):
                 # Store the original message text directly
                 embedding = llm.get_embedding(content)
                 kid = db.add_knowledge(

@@ -156,7 +156,7 @@ def run_private_simulation(project_name):
             if agent_task and isinstance(agent_task, dict):
                 task_desc = agent_task.get("task", "")
                 if task_desc:
-                    print(f"\n  [{char_name} 正在执行任务: {task_desc[:60]}...]")
+                    print(f"\n  [{char_name} 正在执行任务: {task_desc}]")
                     try:
                         task_result = get_executor().execute_task(char_name, task_desc)
                     except Exception as e:
@@ -164,7 +164,7 @@ def run_private_simulation(project_name):
 
                     try:
                         persona = CHARACTERS[char_name]["persona"]
-                        report = generate_agent_report(char_name, persona, task_desc, task_result)
+                        report = generate_agent_report(char_name, persona, task_desc, task_result, context=llm_context)
                     except Exception:
                         report = {"name": char_name, "message": f"任务执行完成。\n\n{task_result[:500]}", "knowledge": None}
 
@@ -308,7 +308,7 @@ def sim_private_chat(user, recipient):
             if agent_task and isinstance(agent_task, dict):
                 task_desc = agent_task.get("task", "")
                 if task_desc:
-                    print(f"\n  [{char_name} 正在执行任务: {task_desc[:60]}...]")
+                    print(f"\n  [{char_name} 正在执行任务: {task_desc}]")
                     try:
                         task_result = get_executor().execute_task(char_name, task_desc)
                     except Exception as e:
@@ -316,7 +316,7 @@ def sim_private_chat(user, recipient):
 
                     try:
                         persona = CHARACTERS[char_name]["persona"]
-                        report = generate_agent_report(char_name, persona, task_desc, task_result)
+                        report = generate_agent_report(char_name, persona, task_desc, task_result, context=llm_context)
                     except Exception:
                         report = {"name": char_name, "message": f"任务执行完成。\n\n{task_result[:500]}", "knowledge": None}
 

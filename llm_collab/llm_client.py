@@ -215,8 +215,15 @@ Focus on facts, decisions, and action items. Output ONLY the summary text, no JS
     return chat(system, msgs_text, temperature=0.3)
 
 
-def judge_knowledge_value(sender_name, content):
+def judge_knowledge_value(sender_name, content, context=None):
     """Judge whether a single message contains factual knowledge worth storing.
+
+    Args:
+        sender_name: name of the message sender
+        content: the message text to judge
+        context: optional list of {"name": ..., "message": ...} dicts from the
+                 surrounding conversation, to disambiguate the message's meaning
+
     Returns True if the message contains knowledge, False otherwise.
     """
     system = """You are a knowledge curator. Determine if this message contains factual knowledge worth storing in a knowledge base.
@@ -232,10 +239,19 @@ NOT worth storing (output NO):
 - Pure questions without answers
 - Vague opinions, speculation
 - Command syntax (e.g. /ask, /sync)
+- Content that merely agrees with or restates what someone else already said
+- Redundant information already captured in earlier messages
 
 Output ONLY a single word: YES or NO."""
 
-    user = f"Sender: {sender_name}\nMessage: {content}"
+    if context:
+        ctx_lines = ["[对话上下文]"]
+        for m in context[-20:]:  # last 20 messages for context window
+            ctx_lines.append(f"{m['name']}: {m['message']}")
+        ctx_text = "\n".join(ctx_lines)
+        user = f"{ctx_text}\n\n[待判断]\n{sender_name}: {content}"
+    else:
+        user = f"Sender: {sender_name}\nMessage: {content}"
 
     try:
         result = chat(system, user, temperature=0.1)

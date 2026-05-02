@@ -161,10 +161,10 @@ def main():
     print(f"\nProject: {project_name}  |  User: {user[1]}")
 
     if mode == 1:
-        import group_chat
+        from cli import group_chat
         group_chat.run(user)
     elif mode == 2:
-        import private_chat
+        from cli import private_chat
         private_chat.run(user)
     elif mode == 3:
         import llm_chat

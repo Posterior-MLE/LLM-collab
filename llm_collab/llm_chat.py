@@ -4,7 +4,7 @@ import database as db
 import llm_client as llm
 import router
 import rag_engine as rag
-import private_chat
+from cli import private_chat
 
 
 def print_sep(char="─", width=50):
