@@ -15,6 +15,10 @@ llm_collab/projects/*/workspaces/
 *.swp
 *.swo
 
+# Web frontend
+node_modules/
+llm_collab/web/dist/
+
 # OS
 .DS_Store
 Thumbs.db

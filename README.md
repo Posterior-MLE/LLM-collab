@@ -4,50 +4,104 @@
 
 ## 快速开始
 
+### 方式 A：Web 前端（推荐，前后端分离）
+
 ```bash
 # 1. 设置环境变量
 export DEEPSEEK_API_KEY="sk-your-deepseek-key"
 export QWEN_API_KEY="sk-your-qwen-key"
 
-# 2. 安装依赖
-pip install -r requirements.txt
+# 2. 安装 Python 依赖
+pip install -r llm_collab/requirements.txt
+pip install fastapi uvicorn
 
-# 3. 启动
-python main.py
+# 3. 启动后端 API 服务器
+cd llm_collab
+python -m uvicorn server.main:app --reload --port 8000
 
-# 或跳过交互直接进入
-python main.py -p my_research -u 导师 -m llm
+# 4. 启动前端开发服务器（新终端）
+cd llm_collab/web
+npm install
+npm run dev
+# 打开 http://localhost:5173
 ```
 
-首次启动会引导创建项目，之后每次可选择已有项目或新建。
+### 方式 B：CLI 命令行
+
+```bash
+# 1. 设置环境变量（同上）
+# 2. 安装依赖
+pip install -r llm_collab/requirements.txt
+
+# 3. 启动
+python llm_collab/main.py
+
+# 或跳过交互直接进入
+python llm_collab/main.py -p my_research -u 导师 -m llm
+```
+
+### 方式 C：Tkinter GUI（桌面原生）
+
+```bash
+python -m llm_collab.gui -p my_project -u 导师 -m llm
+# 或交互式：
+python -m llm_collab.gui
+```
+
+三种方式共享同一套数据库（`projects/` 目录），可随意切换。首次启动会引导创建项目。
 
 ## 项目结构
 
 ```
 llm_collab/
-├── main.py              # 入口：项目 → 用户 → 模式
-├── group_chat.py        # 模式1：项目群聊
-├── private_chat.py      # 模式2：1对1私聊
-├── llm_chat.py          # 模式3：LLM 助手
-├── simulator.py         # 虚拟实验室入口（薄包装）
-├── simulator/           # 虚拟实验室包
-│   ├── __init__.py
-│   ├── main.py          #   入口 & 模式分发
-│   ├── characters.py    #   角色定义
-│   ├── display.py       #   显示工具
-
-│   ├── simulation.py    #   LLM 模拟核心
-│   ├── agent_executor.py #   Agent 执行器（OpenCode SDK）
-│   ├── group_sim.py     #   群聊模拟
-│   └── private_sim.py   #   私聊模拟
-├── database.py          # SQLite 数据层
-├── llm_client.py        # LLM API 封装
-├── router.py            # 消息路由
-├── rag_engine.py        # RAG 检索（向量 + 图谱双模式）
-├── graph_rag.py         # GraphRAG 轻量知识图谱
-├── gui/                 # Tkinter GUI 界面
-├── config.json          # API 配置
-└── projects/            # 项目数据库（相互隔离）
+├── main.py                 # CLI 入口：项目 → 用户 → 模式
+├── cli/                    # 命令行交流模块
+│   ├── group_chat.py       #   模式1：项目群聊
+│   └── private_chat.py     #   模式2：1对1私聊
+├── llm_chat.py             # 模式3：LLM 助手
+├── simulator.py            # 虚拟实验室入口（薄包装）
+├── simulator/              # 虚拟实验室包
+│   ├── main.py             #   入口 & 模式分发
+│   ├── characters.py       #   角色定义（老组员A/B、新组员C）
+│   ├── display.py          #   显示工具
+│   ├── simulation.py       #   LLM 模拟核心
+│   ├── agent_executor.py   #   Agent 执行器（OpenCode SDK）
+│   ├── group_sim.py        #   群聊模拟
+│   └── private_sim.py      #   私聊模拟
+├── server/                 # FastAPI 后端 — 为 Web 前端提供 REST API
+│   ├── main.py             #   应用入口、CORS、路由挂载
+│   └── routes/
+│       ├── projects.py     #   项目管理
+│       ├── users.py        #   用户管理
+│       ├── conversations.py #   会话与消息
+│       ├── llm.py          #   LLM 对话、路由、RAG、同步
+│       ├── simulator.py    #   群聊/私聊模拟、Agent 执行
+│       └── knowledge.py    #   知识库、配置、图谱
+├── web/                    # TypeScript Web 前端（前后端分离）
+│   ├── index.html
+│   ├── package.json        #   Vite + TypeScript
+│   ├── vite.config.ts      #   API 代理 → :8000
+│   └── src/
+│       ├── main.ts         #   入口 & 路由
+│       ├── api.ts          #   50 个带类型的 API 调用
+│       ├── state.ts        #   响应式状态管理
+│       ├── types.ts        #   TypeScript 接口定义
+│       ├── screens/        #   页面：项目选择、用户选择、模式选择、主聊天
+│       ├── components/     #   组件：会话面板、聊天视图、输入栏、联系人对话框
+│       └── styles/         #   "Dark Laboratory" 设计系统
+├── gui/                    # Tkinter GUI 界面（保留，功能完整）
+│   ├── app.py              #   主窗口 & 启动流程
+│   ├── chat_view.py        #   聊天气泡
+│   ├── conversation_panel.py # 左侧会话列表
+│   ├── input_bar.py        #   底部输入栏
+│   └── worker.py           #   后台线程
+├── database.py             # SQLite 数据层
+├── llm_client.py           # LLM API 封装
+├── router.py               # 消息路由
+├── rag_engine.py           # RAG 检索（向量 + 图谱双模式）
+├── graph_rag.py            # GraphRAG 轻量知识图谱
+├── config.json             # API 配置
+└── projects/               # 项目数据库（相互隔离）
     ├── projects.json
     ├── project_a.db
     └── project_b.db
@@ -56,23 +110,23 @@ llm_collab/
 ## 启动流程
 
 ```
-python main.py
+Web / CLI / GUI
   → 选择/新建项目
     → 选择用户身份
-      → 选择交流模式 [1/2/3]
+      → 选择交流模式（群聊/私聊/LLM助手）+ 可选模拟器
 ```
 
-**CLI 参数：**
+**CLI 参数（仅 CLI + GUI 模式支持）：**
 
 | 参数 | 说明 |
 |------|------|
-| `-p <name>`, `--project` | 指定项目 |
-| `-u <name>`, `--user` | 指定用户 |
+| `-p <name>`, `--project` | 指定项目（跳过项目选择） |
+| `-u <name>`, `--user` | 指定用户（跳过身份选择） |
 | `-m <mode>`, `--mode` | 指定模式：`group`(1), `private`(2), `llm`(3) |
 
 ## 配置
 
-编辑 `config.json`，LLM 和 Embedding 分别配置，API Key 通过环境变量注入：
+编辑 `llm_collab/config.json`，LLM 和 Embedding 分别配置，API Key 通过环境变量注入：
 
 ```json
 {
@@ -90,6 +144,37 @@ python main.py
 ```
 
 支持任意 OpenAI 兼容接口，切换 provider 只需修改 `base_url` 和 `model`。
+
+## Web 前端设计
+
+前端采用 **"Dark Laboratory"** 设计语言：深色背景配合多层深度、琥珀与青绿点缀、DM Serif Display / JetBrains Mono / Noto Sans SC 字体组合，CSS 全部通过自定义属性驱动。亮暗双色聊天气泡、逐步展示的交错入场动画，以及网络图谱节点的背景纹理，共同营造出科研协作的氛围。
+
+完整的 17 个斜杠命令、两阶段 Agent 并行执行、联系人推荐气泡一键跳转私聊——所有交互逻辑与原始 Tkinter 版本完全一致，零遗漏。
+
+## API 文档
+
+后端启动后访问 `http://localhost:8000/docs` 查看 Swagger UI。
+
+主要端点：
+
+| 方法 | 路径 | 说明 |
+|------|------|------|
+| GET | `/api/projects` | 列出所有项目 |
+| POST | `/api/projects/select` | 选择/初始化项目 |
+| GET | `/api/users` | 列出项目成员 |
+| GET | `/api/conversations` | 列出用户的会话 |
+| POST | `/api/conversations/{id}/messages` | 发送消息 |
+| POST | `/api/llm/chat` | LLM 对话 |
+| POST | `/api/llm/ask` | RAG 知识库查询 |
+| POST | `/api/llm/route` | 消息路由分析 |
+| POST | `/api/sync/{id}` | 同步对话至知识库 |
+| POST | `/api/sim/group` | 群聊 LLM 模拟 |
+| POST | `/api/sim/private` | 私聊 LLM 模拟 |
+| POST | `/api/sim/agent-execute` | Agent 执行任务 |
+| GET | `/api/graph` | 知识图谱统计 |
+| POST | `/api/graph/build` | 构建知识图谱 |
+
+完整 API 文档见 Swagger UI（38 个端点）。
 
 ### OpenCode Agent 配置
 
@@ -314,11 +399,17 @@ Suggested contacts:
 
 独立于主系统的 LLM 角色扮演模拟环境。你固定扮演**导师**，其余三人（老组员A/B、新组员C）由 LLM 角色扮演。支持三种交流模式。
 
+**所有三种启动方式均支持模拟器模式**：在模式选择界面勾选"模拟器模式"即可（Web 端为复选框，CLI/GUI 通过 `/sim` 或菜单切换）。
+
 ```bash
-python simulator.py                     # 交互选择项目和模式
-python simulator.py -p my_project       # 指定项目，交互选模式
-python simulator.py -p my_project -m group  # 直接进入群聊模式
-python -m llm_collab.simulator.main     # 模块方式运行
+# CLI
+python -m llm_collab.simulator.main                     # 交互选择项目和模式
+python -m llm_collab.simulator.main -p my_project -m group  # 直接进入群聊模拟
+
+# GUI
+python -m llm_collab.gui -p my_project -u 导师 -m llm
+
+# Web — 在模式选择界面勾选"模拟器模式"
 ```
 
 ### Agent 能力

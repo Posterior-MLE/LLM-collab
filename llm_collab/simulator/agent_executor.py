@@ -3,10 +3,12 @@
 Each character gets:
 - An isolated workspace directory under projects/<project>/workspaces/<name>/
 - An independent OpenCode session (reused across tasks)
+- Live task state exposed for real-time monitoring
 """
 
 import json
 import os
+import threading
 import time
 
 from ai4pa_opencode_sdk import OpencodeSDK
@@ -15,7 +17,9 @@ from ai4pa_opencode_sdk import OpencodeSDK
 class AgentExecutor:
     def __init__(self, base_url, api_key):
         self.client = OpencodeSDK(base_url=base_url, api_key=api_key)
-        self._sessions = {}       # character_name → session_id
+        self._sessions: dict[str, str] = {}       # character_name → session_id
+        self._task_states: dict[str, dict] = {}   # character_name → live state
+        self._lock = threading.Lock()
         self._base_workspace = None
 
     def set_workspace(self, base_dir):
@@ -29,122 +33,349 @@ class AgentExecutor:
         return os.path.abspath(d)
 
     def _get_or_create_session(self, character_name):
-        if character_name in self._sessions:
-            return self._sessions[character_name]
-        char_dir = self._char_dir(character_name)
+        # Fast path: already cached (read without lock is safe in CPython for str keys)
+        sid = self._sessions.get(character_name)
+        if sid is not None:
+            return sid
 
-        # Try to recover persisted session from previous runs
-        session_file = os.path.join(char_dir, "session.json")
-        if os.path.exists(session_file):
+        with self._lock:
+            # Double-check inside lock
+            sid = self._sessions.get(character_name)
+            if sid is not None:
+                return sid
+
+            char_dir = self._char_dir(character_name)
+
+            session_file = os.path.join(char_dir, "session.json")
+            if os.path.exists(session_file):
+                try:
+                    with open(session_file, "r", encoding="utf-8") as f:
+                        stored = json.load(f)
+                    stored_id = stored.get("session_id")
+                    if stored_id:
+                        try:
+                            self.client.session.retrieve(stored_id)
+                            self.client.session.update(stored_id, directory=char_dir)
+                            self._sessions[character_name] = stored_id
+                            return stored_id
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+
+            session = self.client.session.create(
+                directory=char_dir,
+                managed_by="sdk",
+                title=f"Sim-{character_name}",
+            )
+            self._sessions[character_name] = session.id
+
             try:
-                with open(session_file, "r", encoding="utf-8") as f:
-                    stored = json.load(f)
-                stored_id = stored.get("session_id")
-                if stored_id:
-                    # Verify the session still exists and update its directory
-                    # (the stored directory on the server may be stale after restart)
-                    try:
-                        self.client.session.retrieve(stored_id)
-                        self.client.session.update(stored_id, directory=char_dir)
-                        self._sessions[character_name] = stored_id
-                        return stored_id
-                    except Exception:
-                        pass  # Session no longer valid, create a new one
+                with open(session_file, "w", encoding="utf-8") as f:
+                    json.dump({"session_id": session.id, "character": character_name}, f)
             except Exception:
                 pass
 
-        # Create new session
-        session = self.client.session.create(
-            directory=char_dir,
-            managed_by="sdk",
-            title=f"Sim-{character_name}",
-        )
-        self._sessions[character_name] = session.id
+            return session.id
 
-        # Persist session ID for future runs
-        try:
-            with open(session_file, "w", encoding="utf-8") as f:
-                json.dump({"session_id": session.id, "character": character_name}, f)
-        except Exception:
-            pass
+    # ── Live task state for UI monitoring ──
 
-        return session.id
+    def get_task_state(self, character_name) -> dict | None:
+        """Return the current execution state for the given character, or None."""
+        with self._lock:
+            return self._task_states.get(character_name)
 
-    def execute_task(self, character_name, task, timeout=600):
-        """Send a task to the character's agent and wait for completion.
+    def execute_task_async(self, character_name, task, timeout=600):
+        """Start agent execution in a background thread.
 
-        The task is prefixed with a workspace hint so the agent knows its CWD.
-        Returns the final assistant response text, or a timeout message.
+        Returns immediately. Use get_task_state() to poll progress.
+        When state['status'] becomes 'done', read state['result'].
         """
+        with self._lock:
+            self._task_states[character_name] = {
+                "character_name": character_name,
+                "task": task,
+                "status": "starting",
+                "session_id": None,
+                "messages": [],
+                "result": None,
+                "error": None,
+                "started_at": time.time(),
+            }
+
+        def _run():
+            try:
+                self._execute_sync(character_name, task, timeout)
+            except Exception as e:
+                with self._lock:
+                    if character_name in self._task_states:
+                        self._task_states[character_name]["status"] = "error"
+                        self._task_states[character_name]["error"] = str(e)
+
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+
+    def _execute_sync(self, character_name, task, timeout):
+        """Synchronous execution — called inside the background thread."""
         session_id = self._get_or_create_session(character_name)
         char_dir = self._char_dir(character_name)
 
-        # Prepend workspace context so the agent knows where to work
+        print(f"[Agent] {character_name}: session={session_id}, dir={char_dir}")
+
+        with self._lock:
+            self._task_states[character_name]["session_id"] = session_id
+            self._task_states[character_name]["status"] = "running"
+
         full_task = (
             f"你的工作目录是: {char_dir}\n"
             f"请在这个目录下完成所有文件操作。\n\n"
             f"{task}"
         )
+
         self.client.session.send_async_message(
             session_id,
             directory=char_dir,
             parts=[{"type": "text", "text": full_task}],
         )
-        return self._wait_for_result(session_id, timeout)
 
-    def _wait_for_result(self, session_id, timeout):
-        """Poll session status until idle, then extract and return the result text.
+        # Update messages with initial user prompt
+        self._snapshot_session_messages(character_name, session_id)
+        print(f"[Agent] {character_name}: initial snapshot, {len(self._task_states[character_name]['messages'])} msgs")
 
-        Uses session.status.retrieve() which returns an authoritative status:
-        - {"type": "idle"}               → agent finished, we can return
-        - {"type": "wait-tool-result"}   → agent is waiting for a tool (keep polling)
-        - {"type": "retry"}              → agent hit an error and is retrying (keep polling)
+        result = self._wait_for_result(character_name, session_id, timeout)
+        print(f"[Agent] {character_name}: done, result={result[:100] if result else 'None'}...")
 
-        This is far more reliable than text-stability heuristics — it correctly
-        handles long-running tool executions without premature return.
+        with self._lock:
+            self._task_states[character_name]["result"] = result
+            self._task_states[character_name]["status"] = "done"
+
+        # Final snapshot — MUST be outside the lock because
+        # _snapshot_session_messages acquires self._lock internally
+        # and threading.Lock is NOT reentrant.
+        self._snapshot_session_messages(character_name, session_id)
+
+    def _snapshot_session_messages(self, character_name, session_id):
+        """Capture all session messages into _task_states for the UI.
+
+        The SDK message.list() returns List[MessageListResponseItem] where each item has:
+          - info: Message (Union[UserMessage, AssistantMessage]) — contains role
+          - parts: List[Part] — the actual content parts
+        """
+        messages = []
+        try:
+            items = self.client.session.message.list(session_id)
+            item_list = list(items) if items else []
+            for item in item_list:
+                d = item.model_dump() if hasattr(item, "model_dump") else item
+                info = d.get("info", {})
+                role = info.get("role", "unknown")
+                parts = d.get("parts", [])
+
+                for p in parts:
+                    ptype = p.get("type", "?")
+
+                    if ptype == "text":
+                        messages.append({
+                            "role": role, "type": "text",
+                            "content": p.get("text", "")
+                        })
+
+                    elif ptype == "reasoning":
+                        messages.append({
+                            "role": role, "type": "reasoning",
+                            "content": p.get("text", "")
+                        })
+
+                    elif ptype == "tool":
+                        state = p.get("state", {})
+                        status = state.get("status", "?")
+                        args = json.dumps(state.get("input", {}), ensure_ascii=False, indent=2)
+                        messages.append({
+                            "role": role, "type": "tool",
+                            "tool": p.get("tool", "?"),
+                            "tool_status": status,
+                            "tool_input": args[:3000],
+                            "tool_output": str(state.get("output", ""))[:3000] if state.get("output") else "",
+                            "tool_error": state.get("error", ""),
+                            "tool_title": state.get("title", ""),
+                        })
+
+                    elif ptype == "step-start":
+                        messages.append({
+                            "role": role, "type": "step",
+                            "content": "▶ 步骤开始"
+                        })
+
+                    elif ptype == "step-finish":
+                        reason = p.get("reason", "")
+                        tokens = p.get("tokens", {})
+                        cost = p.get("cost", 0)
+                        messages.append({
+                            "role": role, "type": "step",
+                            "content": f"✓ 步骤结束 · {reason} · tokens: ↑{tokens.get('input', 0)} ↓{tokens.get('output', 0)} · ${cost:.4f}"
+                        })
+
+                    elif ptype == "agent":
+                        messages.append({
+                            "role": role, "type": "agent",
+                            "content": f"Agent: {p.get('name', '?')}"
+                        })
+
+                    elif ptype == "subtask":
+                        messages.append({
+                            "role": role, "type": "subtask",
+                            "content": p.get("prompt", "")
+                        })
+
+                    elif ptype == "retry":
+                        error = p.get("error", {})
+                        messages.append({
+                            "role": role, "type": "retry",
+                            "content": f"重试(#{p.get('attempt', '?')}): {error.get('message', '')}"
+                        })
+
+                    elif ptype == "snapshot":
+                        messages.append({
+                            "role": role, "type": "snapshot",
+                            "content": p.get("snapshot", "")[:3000]
+                        })
+
+                    elif ptype == "patch":
+                        files = p.get("files", [])
+                        messages.append({
+                            "role": role, "type": "patch",
+                            "content": f"修改文件: {', '.join(files)}"
+                        })
+
+                    elif ptype == "compaction":
+                        messages.append({
+                            "role": role, "type": "text",
+                            "content": "[上下文压缩]" + (" (自动)" if p.get("auto") else "")
+                        })
+
+        except Exception as exc:
+            import traceback
+            messages.append({
+                "role": "system", "type": "text",
+                "content": f"[消息解析出错: {exc}]\n{traceback.format_exc()}"
+            })
+
+        print(f"[Agent] {character_name}: snapshot {len(item_list)} items → {len(messages)} messages")
+        with self._lock:
+            self._task_states[character_name]["messages"] = messages
+
+    def _wait_for_result(self, character_name, session_id, timeout):
+        """Poll session status until idle, updating live messages each cycle.
+
+        Every SDK call (message.list, status.retrieve) runs inside a daemon
+        thread with a hard join() timeout so a hung HTTP request can never
+        block the deadline check.
         """
         deadline = time.time() + timeout
-        poll_interval = 3  # Status checks are lightweight, poll frequently
+        poll_interval = 3
 
-        # Give the agent a moment to start processing
         time.sleep(poll_interval)
 
         while time.time() < deadline:
+            # ── Run one poll cycle in a thread — any SDK hang is contained ──
+            done_text = self._poll_cycle(character_name, session_id, cycle_timeout=10)
+            if done_text:
+                return done_text
+
+            time.sleep(poll_interval)
+
+        # ── Timed out ──
+        with self._lock:
+            if character_name in self._task_states:
+                self._task_states[character_name]["status"] = "timeout"
+
+        last_text = self._poll_cycle_extract_text(session_id)
+        if last_text:
+            return last_text
+        return "[Agent 超时] 任务执行超过时间限制，未能完成。"
+
+    def _poll_cycle(self, character_name, session_id, cycle_timeout):
+        """Snapshot + status check + text extraction in one cancellable thread.
+
+        Returns the final assistant text if the agent is idle, None otherwise.
+        If the thread does not finish within *cycle_timeout* seconds it is
+        abandoned (daemon) and the poll loop keeps spinning.
+        """
+        result = [None]
+
+        def _cycle():
             try:
+                self._snapshot_session_messages(character_name, session_id)
                 status = self.client.session.status.retrieve(session_id)
                 status_dict = status.model_dump() if hasattr(status, "model_dump") else status
                 if status_dict.get("type") == "idle":
                     text = self._extract_last_assistant_text(session_id)
                     if text:
-                        return text
-                    # Rare edge case: idle but no text yet (agent may still be writing)
+                        result[0] = text
             except Exception:
-                pass  # Status check failed, keep polling
+                pass
 
-            time.sleep(poll_interval)
+        t = threading.Thread(target=_cycle, daemon=True)
+        t.start()
+        t.join(cycle_timeout)
+        if t.is_alive():
+            print(f"[Agent] {character_name}: poll cycle timed out after {cycle_timeout}s")
+        return result[0]
 
-        # Timeout: return whatever partial text we have
-        last_text = self._extract_last_assistant_text(session_id)
-        if last_text:
-            return last_text
-        return "[Agent 超时] 任务执行超过时间限制，未能完成。"
+    def _poll_cycle_extract_text(self, session_id):
+        """Extract text with timeout — used for the final attempt after deadline."""
+        result = [None]
+
+        def _run():
+            try:
+                result[0] = self._extract_last_assistant_text(session_id)
+            except Exception:
+                pass
+
+        t = threading.Thread(target=_run, daemon=True)
+        t.start()
+        t.join(5)
+        return result[0]
 
     def _extract_last_assistant_text(self, session_id):
+        """Extract the final assistant response text from the session messages.
+
+        Collects text/reasoning parts from all assistant-role MessageListResponseItems,
+        returns everything after the first text (which is the user's prompt).
+        """
         try:
-            messages = self.client.session.message.list(session_id)
+            items = self.client.session.message.list(session_id)
             texts = []
-            for msg in messages:
-                d = msg.model_dump() if hasattr(msg, "model_dump") else msg
+            for item in items:
+                d = item.model_dump() if hasattr(item, "model_dump") else item
+                info = d.get("info", {})
+                role = info.get("role", "unknown")
                 parts = d.get("parts", [])
                 for p in parts:
-                    if p.get("type") == "text" and p.get("text"):
-                        texts.append(p["text"])
-            # First text is the user message, subsequent ones are assistant responses
+                    if p.get("type") in ("text", "reasoning") and p.get("text"):
+                        texts.append((role, p["text"]))
+            # First text is always the user prompt; return everything after it
             if len(texts) > 1:
-                return "\n".join(texts[1:])
+                return "\n".join(t[1] for t in texts[1:])
             return None
         except Exception as e:
             return f"[Agent 读取结果失败: {e}]"
+
+    def execute_task(self, character_name, task, timeout=600):
+        """Blocking execute — used by CLI. Returns final result text."""
+        self.execute_task_async(character_name, task, timeout)
+        deadline = time.time() + timeout + 30  # 30s grace beyond _wait_for_result
+        while time.time() < deadline:
+            state = self.get_task_state(character_name)
+            if state and state["status"] in ("done", "error", "timeout"):
+                return state.get("result") or state.get("error") or "[Agent 无结果]"
+            time.sleep(1)
+        # Force timeout if background thread still hasn't finished
+        with self._lock:
+            if character_name in self._task_states:
+                self._task_states[character_name]["status"] = "timeout"
+                self._task_states[character_name]["error"] = "Blocking poll timed out"
+        return "[Agent 超时] 任务执行超过时间限制。"
 
     def cleanup(self):
         for name, sid in list(self._sessions.items()):
@@ -153,6 +384,7 @@ class AgentExecutor:
             except Exception:
                 pass
         self._sessions.clear()
+        self._task_states.clear()
 
 
 # ── Singleton ──

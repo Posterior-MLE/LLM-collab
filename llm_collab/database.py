@@ -506,7 +506,7 @@ def get_conversation(conv_id):
         conn.close()
         return None
     c.execute(
-        """SELECT cm.id, cm.content, cm.created_at,
+        """SELECT cm.id, cm.content, cm.created_at, cm.sender_id,
                   (SELECT name FROM users WHERE id = cm.sender_id) as sender_name
            FROM conversation_messages cm WHERE cm.conversation_id = ?
            ORDER BY cm.created_at ASC""",
@@ -542,7 +542,7 @@ def get_conversation_messages(conv_id):
     conn = get_conn()
     c = conn.cursor()
     c.execute(
-        """SELECT cm.id, cm.content, cm.created_at,
+        """SELECT cm.id, cm.content, cm.created_at, cm.sender_id,
                   (SELECT name FROM users WHERE id = cm.sender_id) as sender_name
            FROM conversation_messages cm WHERE cm.conversation_id = ?
            ORDER BY cm.created_at ASC""",

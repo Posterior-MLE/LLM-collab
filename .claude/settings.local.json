@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python -c \"from llm_collab.simulator.agent_executor import AgentExecutor; print\\('Import OK'\\)\")"
+    ]
+  }
+}
