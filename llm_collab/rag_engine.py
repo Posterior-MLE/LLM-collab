@@ -174,13 +174,15 @@ def _sync_graph(conversation_id, user):
     all_msgs = db.get_conversation_messages(conversation_id)
     full_context = [{"name": m[3], "message": m[1]} for m in (all_msgs or [])]
 
+    project_name = getattr(db, "_active_project", None)
+
     stored = 0
     skipped = 0
     errors = []
 
     for msg_id, content, sender_id, sender_name in msgs:
         try:
-            if llm.judge_knowledge_value(sender_name, content, context=full_context):
+            if llm.judge_knowledge_value(sender_name, content, context=full_context, project_name=project_name):
                 # Store the original message text directly
                 embedding = llm.get_embedding(content)
                 kid = db.add_knowledge(

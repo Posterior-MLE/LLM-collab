@@ -129,7 +129,14 @@ class AgentExecutor:
         full_task = (
             f"你的工作目录是: {char_dir}\n"
             f"请在这个目录下完成所有文件操作。\n\n"
-            f"{task}"
+            f"{task}\n\n"
+            f"───\n"
+            f"任务完成后，请提供一份详细总结，包含以下内容：\n"
+            f"1. 你创建或修改了哪些文件，做了什么改动\n"
+            f"2. 关键结果、数据或输出\n"
+            f"3. 遇到的问题以及如何解决的（如有）\n"
+            f"4. 结论或建议\n"
+            f"请用中文撰写，要具体、有细节，不要只是泛泛而谈。"
         )
 
         self.client.session.send_async_message(
@@ -335,7 +342,7 @@ class AgentExecutor:
                 status = self.client.session.status.retrieve(session_id)
                 status_dict = status.model_dump() if hasattr(status, "model_dump") else status
                 if status_dict.get("type") == "idle":
-                    text = self._extract_last_assistant_text(session_id)
+                    text = self._extract_all_assistant_text(session_id)
                     if text:
                         result[0] = text
             except Exception:
@@ -354,7 +361,7 @@ class AgentExecutor:
 
         def _run():
             try:
-                result[0] = self._extract_last_assistant_text(session_id)
+                result[0] = self._extract_all_assistant_text(session_id)
             except Exception:
                 pass
 
@@ -363,7 +370,7 @@ class AgentExecutor:
         t.join(5)
         return result[0]
 
-    def _extract_last_assistant_text(self, session_id):
+    def _extract_all_assistant_text(self, session_id):
         """Extract the final assistant response text from the session messages.
 
         Collects text/reasoning parts from all assistant-role MessageListResponseItems,

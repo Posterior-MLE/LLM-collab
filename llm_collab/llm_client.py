@@ -206,16 +206,27 @@ Output JSON only."""
 
 
 def summarize_conversation(messages):
-    """Summarize a conversation for knowledge base storage."""
+    """Summarize a conversation for knowledge base storage.
+
+    The summary should distill the project-relevant information from the
+    conversation — facts, decisions, findings, technical details — and
+    discard greetings, chit-chat, and off-topic content.
+    """
     msgs_text = "\n".join(f"{m[3]}: {m[1]}" for m in messages)
 
-    system = """Summarize this conversation into a concise knowledge entry.
-Focus on facts, decisions, and action items. Output ONLY the summary text, no JSON, no markdown."""
+    system = """你是项目的知识管理员。请从以下对话中提取**与项目相关**的有价值信息，整理成一条简洁的知识条目。
+
+要求：
+1. 只提取关于项目的事实、数据、决策、结论、技术方案、进展——跳过问候、闲聊和与项目无关的内容
+2. 如果对话中没有项目相关的实质信息，直接回复"无项目相关信息"
+3. 用中文撰写，简洁即可，不需要 JSON 格式
+
+请直接输出摘要文本。"""
 
     return chat(system, msgs_text, temperature=0.3)
 
 
-def judge_knowledge_value(sender_name, content, context=None):
+def judge_knowledge_value(sender_name, content, context=None, project_name=None):
     """Judge whether a single message contains factual knowledge worth storing.
 
     Args:
@@ -223,26 +234,36 @@ def judge_knowledge_value(sender_name, content, context=None):
         content: the message text to judge
         context: optional list of {"name": ..., "message": ...} dicts from the
                  surrounding conversation, to disambiguate the message's meaning
+        project_name: optional project name for context-aware judgment
 
     Returns True if the message contains knowledge, False otherwise.
     """
-    system = """You are a knowledge curator. Determine if this message contains factual knowledge worth storing in a knowledge base.
+    project_hint = f"当前项目是「{project_name}」。请判断这条消息是否包含与该项目相关的有价值信息。" if project_name else ""
 
-Worth storing (output YES):
-- Experimental results, metrics, data points
-- Technical methods, procedures, configurations
-- Decisions, conclusions, findings
-- Concrete facts about the project
+    system = f"""你是项目的知识管理员。判断这条消息是否提供了**关于本项目**的有价值信息，值得存入知识库。
 
-NOT worth storing (output NO):
-- Greetings, chit-chat, acknowledgments
-- Pure questions without answers
-- Vague opinions, speculation
-- Command syntax (e.g. /ask, /sync)
-- Content that merely agrees with or restates what someone else already said
-- Redundant information already captured in earlier messages
+{project_hint}
 
-Output ONLY a single word: YES or NO."""
+核心判断标准：这条消息是否向阅读者传递了关于本项目的实质性认知？阅读者能否从中获得他之前不知道的项目相关信息？
+
+值得存储（输出 YES）：
+- 关于本项目的实验数据、指标、测试结果
+- 与本项目相关的技术方案、配置、操作流程
+- 项目中的决策、结论、发现、洞察
+- 对项目中具体问题的分析、诊断、解决方案
+- 项目成员贡献的领域知识或专业判断
+- 项目进展中的关键节点、里程碑、成果总结
+
+不值得存储（输出 NO）：
+- 问候、闲聊、客套话
+- 纯提问（没有附带答案或信息）
+- 模糊的观点、猜测、没有依据的推断
+- 命令语法（如 /ask、/sync 等指令）
+- 仅表示同意或复述他人已说过的内容
+- 与前面消息重复的冗余信息
+- 与项目无关的通用话题
+
+输出 ONLY 一个词：YES 或 NO。"""
 
     if context:
         ctx_lines = ["[对话上下文]"]
