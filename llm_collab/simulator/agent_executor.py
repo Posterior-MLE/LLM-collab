@@ -147,7 +147,9 @@ class AgentExecutor:
 
         with self._lock:
             self._task_states[character_name]["result"] = result
-            self._task_states[character_name]["status"] = "done"
+            # Don't overwrite timeout — _wait_for_result already sets it
+            if self._task_states[character_name].get("status") != "timeout":
+                self._task_states[character_name]["status"] = "done"
 
         # Final snapshot — MUST be outside the lock because
         # _snapshot_session_messages acquires self._lock internally
