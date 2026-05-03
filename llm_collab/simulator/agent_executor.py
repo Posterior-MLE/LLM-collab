@@ -267,24 +267,48 @@ class AgentExecutor:
     def _wait_for_result(self, character_name, session_id, timeout):
         """Poll session status until idle, updating live messages each cycle.
 
-        Every SDK call (message.list, status.retrieve) runs inside a daemon
-        thread with a hard join() timeout so a hung HTTP request can never
-        block the deadline check.
+        Every SDK call runs inside a daemon thread with a hard join() timeout
+        so a hung HTTP request can never block the deadline check.
+
+        Two timeout layers:
+        - *hard deadline* (default 300s): absolute maximum wait time
+        - *stale timeout* (default 90s): if no new messages appear for this
+          long, the agent is considered stuck and we return the best text we have
         """
-        deadline = time.time() + timeout
+        deadline = time.time() + min(timeout, 300)
         poll_interval = 3
+        stale_timeout = 90
+        stale_since = None
 
         time.sleep(poll_interval)
 
         while time.time() < deadline:
-            # ── Run one poll cycle in a thread — any SDK hang is contained ──
+            prev_count = len(
+                self._task_states.get(character_name, {}).get("messages", [])
+            )
+            # ── One poll cycle, fully thread-protected ──
             done_text = self._poll_cycle(character_name, session_id, cycle_timeout=10)
             if done_text:
                 return done_text
 
+            curr_count = len(
+                self._task_states.get(character_name, {}).get("messages", [])
+            )
+            if curr_count != prev_count:
+                stale_since = None          # new messages → reset staleness
+            elif stale_since is None:
+                stale_since = time.time()   # start counting
+
+            if stale_since and (time.time() - stale_since) >= stale_timeout:
+                with self._lock:
+                    if character_name in self._task_states:
+                        self._task_states[character_name]["status"] = "done"
+                last_text = self._poll_cycle_extract_text(session_id)
+                return last_text or "[Agent] 长时间无新输出，任务可能已卡死。"
+
             time.sleep(poll_interval)
 
-        # ── Timed out ──
+        # ── Hard deadline hit ──
         with self._lock:
             if character_name in self._task_states:
                 self._task_states[character_name]["status"] = "timeout"

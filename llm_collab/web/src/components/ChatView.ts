@@ -42,8 +42,21 @@ export class AgentLogHandle {
 
     header.addEventListener("click", () => {
       this.expanded = !this.expanded;
-      this.logBody.style.display = this.expanded ? "block" : "none";
-      toggleBtn.textContent = this.expanded ? "收起 ▲" : "展开 ▼";
+      if (this.expanded) {
+        const px = Math.max(250, Math.floor(window.innerHeight * 0.55));
+        this.logBody.style.height = px + "px";
+        this.logBody.style.display = "block";
+        toggleBtn.textContent = "收起 ▲";
+        requestAnimationFrame(() => {
+          requestAnimationFrame(() => {
+            this.el.scrollIntoView({ behavior: "smooth", block: "start" });
+          });
+        });
+      } else {
+        this.logBody.style.display = "none";
+        this.logBody.style.height = "";
+        toggleBtn.textContent = "展开 ▼";
+      }
     });
 
     this.el.appendChild(header);
@@ -51,6 +64,20 @@ export class AgentLogHandle {
   }
 
   updateMessages(messages: AgentMessage[]): void {
+    // Auto-expand on first meaningful data so the user sees the live chain
+    if (!this.expanded && messages.length > 0) {
+      this.expanded = true;
+      const px = Math.max(250, Math.floor(window.innerHeight * 0.55));
+      this.logBody.style.height = px + "px";
+      this.logBody.style.display = "block";
+      const toggleBtn = this.el.querySelector(".agent-log-toggle") as HTMLElement;
+      if (toggleBtn) toggleBtn.textContent = "收起 ▲";
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          this.el.scrollIntoView({ behavior: "smooth", block: "start" });
+        });
+      });
+    }
     if (messages.length === 0) {
       this.logBody.innerHTML = "<div class='agent-log-empty'>等待 Agent 响应…</div>";
       return;
