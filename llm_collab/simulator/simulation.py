@@ -3,19 +3,38 @@
 import json
 import llm_client as llm
 
-from .characters import build_personas_block
-from .display import format_history
+from .characters import build_personas_block, get_characters_from_config
 
 
-def simulate_responses(history, advisor_message):
+def _format_history(history, max_recent=20):
+    """Format conversation history for the LLM prompt."""
+    recent = history[-max_recent:] if len(history) > max_recent else history
+    lines = []
+    for entry in recent:
+        lines.append(f"[{entry['name']}]: {entry['message']}")
+    return "\n".join(lines)
+
+
+def simulate_responses(history, advisor_message, characters=None):
     """Generate responses from team members based on conversation context.
+
+    Args:
+        history: list of {name, message} dicts
+        advisor_message: the latest message from the advisor
+        characters: optional list of {name, role, persona} dicts.
+                    If None, reads from project_config or falls back to defaults.
+
     Returns list of {name, message, knowledge} dicts.
     """
+    if characters is None:
+        characters = get_characters_from_config()
 
-    personas = build_personas_block()
-    history_text = format_history(history)
+    personas = build_personas_block(characters)
+    history_text = _format_history(history)
 
-    system = f"""你是一个科研群组聊天模拟器。你将同时扮演以下三位成员：
+    member_count = len(characters) if characters else 3
+
+    system = f"""你是一个科研群组聊天模拟器。你将同时扮演以下{member_count}位成员：
 
 {personas}
 
@@ -31,9 +50,9 @@ def simulate_responses(history, advisor_message):
 重要：你扮演的角色具备真正的编程和实验执行能力。如果导师要求执行编程任务、实验、数据分析、文件操作或联网搜索等，你应该设置 agent_task 字段来描述具体任务，并且你给出的agent_task必须包含能正确完成任务的所有信息（因为完成该任务的agent不具备你拥有的上下文知识）。message 作为执行前的过渡语（如"我来做这个..."）。不需要执行任务时 agent_task 设为 null。
 
 输出纯 JSON 数组：
-[{{"name": "老组员A", "message": "...", "knowledge": "事实摘要或null", "agent_task": null}}, ...]
+[{{"name": "...", "message": "...", "knowledge": "事实摘要或null", "agent_task": null}}, ...]
 如果收到编程/实验任务，agent_task 示例：
-[{{"name": "老组员A", "message": "我来写这个训练脚本", "knowledge": null, "agent_task": {{"task": "编写PyTorch训练MNIST的脚本并运行"}}}}]
+[{{"name": "...", "message": "我来写这个训练脚本", "knowledge": null, "agent_task": {{"task": "编写PyTorch训练MNIST的脚本并运行"}}}}]
 如果没有成员需要回复，输出空数组 []。"""
 
     user = f"""对话历史：
@@ -60,10 +79,10 @@ def simulate_responses(history, advisor_message):
 
 def simulate_single_response(character_name, persona, history, user_message):
     """Generate a response from ONE character in private chat.
-    Returns {name, message, knowledge} dict, or None if the character wouldn't reply.
+    Returns {name, message, knowledge} dict.
     """
 
-    history_text = format_history(history)
+    history_text = _format_history(history)
 
     system = f"""你是一个科研私聊模拟器。你将扮演以下成员：
 

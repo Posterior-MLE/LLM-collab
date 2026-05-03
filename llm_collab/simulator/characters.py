@@ -1,4 +1,8 @@
-"""Character profiles for the virtual lab simulator."""
+"""Character profiles for the virtual lab simulator.
+
+CHARACTERS is the default preset template. At runtime, characters are read
+from project_config (characters_config key), which is set during project setup.
+"""
 
 CHARACTERS = {
     "老组员A": {
@@ -30,8 +34,34 @@ CHARACTERS = {
 OTHER_MEMBERS = ["老组员A", "老组员B", "新组员C"]
 
 
-def build_personas_block():
+def build_personas_block(characters=None):
+    """Build a persona block string for the LLM prompt.
+
+    Args:
+        characters: optional list of {name, role, persona} dicts.
+                    If None, uses the default CHARACTERS.
+    """
+    if characters is None:
+        characters = [{"name": n, **info} for n, info in CHARACTERS.items()]
     lines = []
-    for name, info in CHARACTERS.items():
-        lines.append(f"### {name}\n{info['persona']}")
+    for c in characters:
+        lines.append(f"### {c['name']}\n{c['persona']}")
     return "\n\n".join(lines)
+
+
+def get_characters_from_config():
+    """Read character configs from current project's project_config.
+    Returns list of {name, role, persona} dicts, or None if not configured.
+    """
+    import json
+    import database as db
+    sim_enabled = db.get_project_config_int("sim_enabled", 0)
+    if not sim_enabled:
+        return None
+    raw = db.get_project_config("characters_config")
+    if not raw:
+        return None
+    try:
+        return json.loads(raw)
+    except (json.JSONDecodeError, TypeError):
+        return None

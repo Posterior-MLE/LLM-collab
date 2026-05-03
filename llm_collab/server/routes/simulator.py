@@ -37,8 +37,10 @@ class AgentExecuteBody(BaseModel):
 @router.post("/sim/group")
 def group_simulate(body: GroupSimBody):
     from simulator.simulation import simulate_responses
+    from simulator.characters import get_characters_from_config
     try:
-        responses = simulate_responses(body.history, body.last_message)
+        characters = get_characters_from_config()
+        responses = simulate_responses(body.history, body.last_message, characters=characters)
         return {"responses": responses}
     except Exception as e:
         return {"error": str(e)}
@@ -100,8 +102,17 @@ def agent_status(character_name: str):
 
 @router.get("/sim/characters")
 def get_characters():
-    from simulator.characters import CHARACTERS, OTHER_MEMBERS
-    return {"characters": CHARACTERS, "members": OTHER_MEMBERS}
+    from simulator.characters import CHARACTERS, OTHER_MEMBERS, get_characters_from_config
+    config_chars = get_characters_from_config()
+    if config_chars is not None:
+        # Convert list to dict keyed by name for backward compat
+        chars_dict = {}
+        members = []
+        for c in config_chars:
+            chars_dict[c["name"]] = {"role": c["role"], "persona": c["persona"]}
+            members.append(c["name"])
+        return {"characters": chars_dict, "members": members, "sim_enabled": True}
+    return {"characters": {}, "members": [], "sim_enabled": False}
 
 
 @router.post("/sim/set-workspace")

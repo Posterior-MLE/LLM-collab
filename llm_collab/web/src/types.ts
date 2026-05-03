@@ -108,5 +108,11 @@ export interface AgentMessage {
   tool_title?: string;
 }
 
-export type AppScreen = "project" | "user" | "mode" | "chat";
-export type ChatMode = "group" | "private" | "llm";
+export type AppScreen = "project" | "setup" | "chat";
+
+export interface CharacterConfig {
+  name: string;
+  role: string;
+  persona: string;
+  enabled: boolean;
+}

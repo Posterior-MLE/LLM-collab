@@ -286,7 +286,7 @@ class AgentExecutor:
         """
         deadline = time.time() + min(timeout, 300)
         poll_interval = 3
-        stale_timeout = 90
+        stale_timeout = 60
         stale_since = None
 
         time.sleep(poll_interval)

@@ -1,14 +1,11 @@
-import { state, notify, setScreen, setSimMode } from "../state";
-import { setMode } from "../state";
-import { render as rerenderApp } from "../main";
+import { state, setScreen } from "../state";
 import { renderConversationPanel } from "../components/ConversationPanel";
 import { ChatView, AgentLogHandle } from "../components/ChatView";
 import { InputBar } from "../components/InputBar";
-import { showRecipientDialog } from "../components/RecipientDialog";
 import {
   sendMessage, getConversation, getMessages,
-  getOrCreatePrivate, getOrCreateGroup, getOrCreateLLM,
-  llmChat, llmRoute, confirmRoutes, llmAsk, suggestContacts,
+  getOrCreateGroup,
+  llmAsk, llmChat, suggestContacts,
   commitKnowledge, syncConversation, getInbox,
   listKnowledge, getGraphStats, buildGraph, getConfig, setConfig,
   simGroup, simPrivate, simAgentReport, simAgentExecute, simAgentStatus,
@@ -22,15 +19,7 @@ let inputBar: InputBar;
 let convPanelEl: HTMLElement;
 let headerEl: HTMLElement;
 let thinkingEl: HTMLElement;
-let charactersCache: Record<string, { role: string; persona: string }> | null = null;
-
-async function ensureCharacters(): Promise<Record<string, { role: string; persona: string }>> {
-  if (!charactersCache) {
-    const result = await getCharacters(state.project!.name);
-    charactersCache = result.characters;
-  }
-  return charactersCache;
-}
+let currentConvType = "group";
 
 export function renderChatScreen(): HTMLElement {
   const el = document.createElement("div");
@@ -47,7 +36,7 @@ export function renderChatScreen(): HTMLElement {
   headerEl.className = "chat-header";
   headerEl.textContent = "";
 
-  chatView = new ChatView(onContactClick);
+  chatView = new ChatView();
   const chatViewEl = chatView.getElement();
 
   // Thinking indicator
@@ -77,49 +66,15 @@ export function renderChatScreen(): HTMLElement {
 
 async function onConvSelected(convId: number | null): Promise<void> {
   if (convId === null) {
-    // Home
     state.currentConvId = null;
-    state.chatType = null;
-    state.recipient = null;
     setScreen("project");
     return;
   }
   if (convId === state.currentConvId) return;
 
-  const wasSim = state.simMode;
   state.currentConvId = convId;
-  const project = state.project!.name;
-
-  // Fetch conversation type
-  try {
-    const conv = await getConversation(convId, project);
-    if ("error" in conv) return;
-    state.chatType = conv.chat_type;
-    state.simMode = state.simConvIds.has(convId);
-
-    // Inherit sim mode from parent context
-    if (wasSim && conv.chat_type === "private" && !state.simMode) {
-      state.simMode = true;
-      state.simConvIds.add(convId);
-    }
-
-    // Set recipient for private chats
-    if (conv.chat_type === "private") {
-      for (const p of conv.participants) {
-        if (p.name !== state.user?.name) {
-          const { users } = await listUsers(project);
-          const found = users.find(u => u.name === p.name);
-          if (found) state.recipient = found;
-          break;
-        }
-      }
-    }
-
-    loadConversation();
-    refreshConvPanel();
-  } catch (e) {
-    saveAndShow(`[ERROR] 切换会话失败: ${e}`);
-  }
+  loadConversation();
+  refreshConvPanel();
 }
 
 async function loadConversation(): Promise<void> {
@@ -131,6 +86,7 @@ async function loadConversation(): Promise<void> {
     const conv = await getConversation(convId, project);
     if ("error" in conv) return;
 
+    currentConvType = conv.chat_type;
     const typeLabels: Record<string, string> = { group: "群聊", private: "私聊", llm: "LLM" };
     const prefix = typeLabels[conv.chat_type] || "";
     let title = prefix ? `[${prefix}] ${conv.topic}` : conv.topic;
@@ -138,14 +94,14 @@ async function loadConversation(): Promise<void> {
     headerEl.textContent = title;
 
     chatView.clear();
-    chatView.loadMessages(conv.messages, state.user!.id, onContactClick);
+    chatView.loadMessages(conv.messages, state.adminUserId!);
   } catch (e) {
     console.error("Load conversation failed:", e);
   }
 }
 
 function refreshConvPanel(): void {
-  if (!convPanelEl || !state.user) return;
+  if (!convPanelEl) return;
   const newPanel = renderConversationPanel(onConvSelected);
   convPanelEl.replaceWith(newPanel);
   convPanelEl = newPanel;
@@ -154,26 +110,26 @@ function refreshConvPanel(): void {
 // ── Send / Command ──
 
 async function onSend(content: string): Promise<void> {
-  if (!state.currentConvId || !state.user) return;
+  if (!state.currentConvId || !state.adminUserId) return;
   const convId = state.currentConvId;
-  const uid = state.user.id;
-  const uname = state.user.name;
+  const uid = state.adminUserId;
+  const uname = state.adminUserName || "导师";
   const project = state.project!.name;
 
-  // Save + display
   try {
     await sendMessage(convId, uid, content, project);
   } catch (e) { /* continue */ }
   chatView.addMessage(uname, content, true);
 
-  const ct = state.chatType || "private";
-
-  if (ct === "llm") {
+  if (state.simMode) {
+    if (currentConvType === "private") {
+      triggerPrivateSim();
+    } else if (currentConvType === "group") {
+      triggerGroupSim();
+    }
+  }
+  if (currentConvType === "llm") {
     triggerLLMResponse(content);
-  } else if (ct === "group" && state.simMode) {
-    triggerGroupSim();
-  } else if (ct === "private" && state.simMode) {
-    triggerPrivateSim();
   }
 }
 
@@ -182,8 +138,8 @@ async function onCommand(text: string): Promise<void> {
   const cmd = parts[0].toLowerCase();
   const args = parts.slice(1).join(" ");
   const convId = state.currentConvId;
-  const uid = state.user!.id;
-  const uname = state.user!.name;
+  const uid = state.adminUserId!;
+  const uname = state.adminUserName!;
   const project = state.project!.name;
 
   // Save command to conversation
@@ -197,7 +153,6 @@ async function onCommand(text: string): Promise<void> {
     case "/sync": cmdSync(); break;
     case "/history": loadConversation(); break;
     case "/ask": args ? cmdAsk(args) : saveAndShow("用法: /ask <问题>"); break;
-    case "/send": args ? cmdSend(args) : saveAndShow("用法: /send <消息>"); break;
     case "/commit": args ? cmdCommit(args) : saveAndShow("用法: /commit <内容>"); break;
     case "/rag_mode": cmdRagMode(args); break;
     case "/graph": cmdGraph(); break;
@@ -213,40 +168,12 @@ async function onCommand(text: string): Promise<void> {
 
 function saveAndShow(text: string): void {
   const convId = state.currentConvId;
-  const uid = state.user?.id;
+  const uid = state.adminUserId;
   const project = state.project?.name;
   if (convId && uid && project) {
     sendMessage(convId, uid, `[SYS] ${text}`, project).catch(() => {});
   }
   chatView.addSystemMessage(text);
-}
-
-// ── LLM response ──
-
-async function triggerLLMResponse(userMessage: string): Promise<void> {
-  const project = state.project!.name;
-  showThinking("LLM");
-  inputBar.disable();
-
-  try {
-    const system = `你是项目"${project}"的AI助手。回答简洁、专业、有帮助。用中文回复。`;
-    const result = await llmChat(system, userMessage, project);
-    hideThinking();
-    if ("error" in result) {
-      saveAndShow(`[ERROR] LLM 调用失败: ${result.error}`);
-      return;
-    }
-    const reply = result.reply;
-    if (state.currentConvId && state.user) {
-      try { await sendMessage(state.currentConvId, state.user.id, `[LLM] ${reply}`, project); } catch (e) { /* ok */ }
-    }
-    chatView.addMessage("LLM", reply, false);
-  } catch (e) {
-    hideThinking();
-    saveAndShow(`[ERROR] LLM 调用失败: ${e}`);
-  }
-  inputBar.enable();
-  inputBar.focus();
 }
 
 // ── Group simulation ──
@@ -275,7 +202,7 @@ async function triggerGroupSim(): Promise<void> {
 
     const responses = result.responses;
     const agentTasks: { name: string; taskDesc: string; persona: string }[] = [];
-    const characters = await ensureCharacters();
+    const { characters } = await getCharacters(project);
 
     for (const r of responses) {
       const name = r.name;
@@ -441,23 +368,63 @@ async function onAgentReport(name: string, report: AgentReport): Promise<void> {
   }
 }
 
-// ── Private simulation ──
+// ── LLM response ──
 
-async function triggerPrivateSim(): Promise<void> {
-  if (!state.recipient) return;
+async function triggerLLMResponse(userMessage: string): Promise<void> {
   const project = state.project!.name;
   const convId = state.currentConvId!;
-  const charName = state.recipient.name;
-  const characters = await ensureCharacters();
-  const persona = characters[charName]?.persona || "";
-
-  showThinking(charName);
+  const uid = state.adminUserId!;
+  showThinking("LLM");
   inputBar.disable();
 
   try {
-    // Build merged history from group + private
+    const system = `你是项目"${project}"的AI助手。回答简洁、专业、有帮助。用中文回复。`;
+    const result = await llmChat(system, userMessage, project);
+    hideThinking();
+    if ("error" in result) {
+      saveAndShow(`[ERROR] LLM 调用失败: ${result.error}`);
+      inputBar.enable();
+      inputBar.focus();
+      return;
+    }
+    const reply = result.reply;
+    try { await sendMessage(convId, uid, `[LLM] ${reply}`, project); } catch (e) { /* ok */ }
+    chatView.addMessage("LLM", reply, false);
+  } catch (e) {
+    hideThinking();
+    saveAndShow(`[ERROR] LLM 调用失败: ${e}`);
+  }
+  inputBar.enable();
+  inputBar.focus();
+}
+
+// ── Private simulation ──
+
+async function triggerPrivateSim(): Promise<void> {
+  const project = state.project!.name;
+  const convId = state.currentConvId!;
+  const uid = state.adminUserId!;
+
+  // Identify the character from conversation participants
+  const conv = await getConversation(convId, project);
+  if ("error" in conv) return;
+  const characterName = conv.participants.find(p => p.name !== (state.adminUserName || "导师"))?.name;
+  if (!characterName) {
+    saveAndShow("[ERROR] 无法确定私聊对象");
+    return;
+  }
+
+  // Get character persona
+  const { characters } = await getCharacters(project);
+  const persona = characters[characterName]?.persona || "";
+
+  showThinking(characterName);
+  inputBar.disable();
+
+  try {
+    // Merge group + private history for context
     const privateMsgs = await getMessages(convId, project);
-    const groupCid = (await getOrCreateGroup(project)).conversation_id;
+    const { conversation_id: groupCid } = await getOrCreateGroup(project);
     const groupMsgs = await getMessages(groupCid, project);
 
     const seen = new Set<number>();
@@ -474,8 +441,7 @@ async function triggerPrivateSim(): Promise<void> {
       ? privateMsgs.messages[privateMsgs.messages.length - 1].content
       : "";
 
-    // Stage 1
-    const result = await simPrivate(charName, persona, history, lastContent, project);
+    const result = await simPrivate(characterName, persona, history, lastContent, project);
     hideThinking();
 
     if ("error" in result) {
@@ -487,19 +453,23 @@ async function triggerPrivateSim(): Promise<void> {
 
     const response = result.response;
     if (!response) {
-      saveAndShow(`[ERROR] ${charName} LLM 响应解析失败，请重试`);
+      saveAndShow(`[ERROR] ${characterName} LLM 响应解析失败，请重试`);
       inputBar.enable();
       inputBar.focus();
       return;
     }
 
     if (response.message) {
-      try { await sendMessage(convId, state.recipient!.id, response.message, project); } catch (e) { /* ok */ }
-      chatView.addMessage(charName, response.message, false);
+      const { users } = await listUsers(project);
+      const charUser = users.find(u => u.name === characterName);
+      if (charUser) {
+        try { await sendMessage(convId, charUser.id, response.message, project); } catch (e) { /* ok */ }
+      }
+      chatView.addMessage(characterName, response.message, false);
 
       if (response.knowledge && typeof response.knowledge === "string" && response.knowledge.trim()) {
         try {
-          const kr = await commitKnowledge(response.knowledge, charName, project);
+          const kr = await commitKnowledge(response.knowledge, characterName, project);
           if ("knowledge_id" in kr) {
             saveAndShow(`[已自动存入知识库: ${response.knowledge.slice(0, 60)}...]`);
           }
@@ -509,21 +479,22 @@ async function triggerPrivateSim(): Promise<void> {
       }
     }
 
+    // Agent task
     if (response.agent_task && response.agent_task.task) {
       const taskDesc = response.agent_task.task;
       showThinking("Agent执行");
+      state.agentPending = 1;
 
-      // Stage 2: Agent execution with live log
-      const logHandle = chatView.addAgentLog(charName, taskDesc);
+      const logHandle = chatView.addAgentLog(characterName, taskDesc);
       let taskResult: string;
       try {
-        const workspace = `projects/${state.project!.name}`;
-        const startResult = await simAgentExecute(charName, taskDesc, workspace, project);
+        const workspace = `projects/${project}`;
+        const startResult = await simAgentExecute(characterName, taskDesc, workspace, project);
         if ("error" in startResult) {
           taskResult = `[Agent 启动失败: ${startResult.error}]`;
           logHandle.setStatus("error", startResult.error);
         } else {
-          taskResult = await pollAgentStatus(charName, project, logHandle);
+          taskResult = await pollAgentStatus(characterName, project, logHandle);
         }
       } catch (e) {
         taskResult = `[Agent 执行失败: ${e}]`;
@@ -534,27 +505,29 @@ async function triggerPrivateSim(): Promise<void> {
 
       let report: AgentReport;
       try {
-        const reportResult = await simAgentReport(charName, persona, taskDesc, taskResult, history, project);
-        report = "report" in reportResult ? reportResult.report : { name: charName, message: `任务执行完成。\n\n${taskResult.slice(0, 500)}`, knowledge: null };
+        const reportResult = await simAgentReport(characterName, persona, taskDesc, taskResult, history, project);
+        report = "report" in reportResult ? reportResult.report : { name: characterName, message: `任务执行完成。\n\n${taskResult.slice(0, 500)}`, knowledge: null };
       } catch (e) {
-        report = { name: charName, message: `任务执行完成。\n\n${taskResult.slice(0, 500)}`, knowledge: null };
+        report = { name: characterName, message: `任务执行完成。\n\n${taskResult.slice(0, 500)}`, knowledge: null };
       }
 
       if (report.message) {
-        try { await sendMessage(convId, state.recipient!.id, report.message, project); } catch (e) { /* ok */ }
-        chatView.addMessage(charName, report.message, false);
+        const { users } = await listUsers(project);
+        const charUser2 = users.find(u => u.name === characterName);
+        if (charUser2) {
+          try { await sendMessage(convId, charUser2.id, report.message, project); } catch (e) { /* ok */ }
+        }
+        chatView.addMessage(characterName, report.message, false);
 
         if (report.knowledge && typeof report.knowledge === "string" && report.knowledge.trim()) {
           try {
-            const kr = await commitKnowledge(report.knowledge, charName, project);
-            if ("knowledge_id" in kr) {
-              saveAndShow(`[已自动存入知识库: ${report.knowledge.slice(0, 60)}...]`);
-            }
-          } catch (e) {
-            saveAndShow(`[知识存储失败: ${e}]`);
-          }
+            const kr = await commitKnowledge(report.knowledge, characterName, project);
+            if ("knowledge_id" in kr) saveAndShow(`[已自动存入知识库: ${report.knowledge.slice(0, 60)}...]`);
+          } catch (e) { saveAndShow(`[知识存储失败: ${e}]`); }
         }
       }
+
+      state.agentPending = 0;
     }
 
     inputBar.enable();
@@ -567,41 +540,12 @@ async function triggerPrivateSim(): Promise<void> {
   }
 }
 
-// ── Contact click ──
-
-async function onContactClick(contact: Contact): Promise<void> {
-  const name = contact.name;
-  const project = state.project!.name;
-  const uid = state.user!.id;
-
-  try {
-    const { users } = await listUsers(project);
-    const recipient = users.find(u => u.name === name);
-    if (!recipient) {
-      saveAndShow(`用户 '${name}' 不存在。`);
-      return;
-    }
-
-    const { conversation_id } = await getOrCreatePrivate(uid, recipient.id, project);
-    state.currentConvId = conversation_id;
-    state.chatType = "private";
-    state.recipient = recipient;
-    if (state.simMode) {
-      state.simConvIds.add(conversation_id);
-    }
-    loadConversation();
-    refreshConvPanel();
-  } catch (e) {
-    saveAndShow(`[ERROR] 切换失败: ${e}`);
-  }
-}
-
 // ── Slash command implementations ──
 
 async function cmdSync(): Promise<void> {
   const project = state.project!.name;
   const convId = state.currentConvId!;
-  const uname = state.user!.name;
+  const uname = state.adminUserName!;
   showThinking("同步");
 
   try {
@@ -627,8 +571,8 @@ async function cmdSync(): Promise<void> {
 
 async function cmdAsk(question: string): Promise<void> {
   const project = state.project!.name;
-  const uname = state.user!.name;
-  const uid = state.user!.id;
+  const uname = state.adminUserName!;
+  const uid = state.adminUserId!;
   const convId = state.currentConvId!;
   showThinking("知识库搜索");
   inputBar.disable();
@@ -695,79 +639,19 @@ async function cmdAsk(question: string): Promise<void> {
 function showContactsInline(contacts: Contact[]): void {
   for (const c of contacts) {
     const convId = state.currentConvId;
-    const uid = state.user?.id;
+    const uid = state.adminUserId;
     const project = state.project?.name;
     if (convId && uid && project) {
       const json = JSON.stringify(c);
       sendMessage(convId, uid, `[CONTACT] ${json}`, project).catch(() => {});
     }
-    chatView.addContactBubble(c, onContactClick);
+    chatView.addContactBubble(c);
   }
-}
-
-async function cmdSend(content: string): Promise<void> {
-  const project = state.project!.name;
-  const uname = state.user!.name;
-  showThinking("路由分析");
-  inputBar.disable();
-
-  try {
-    const result = await llmRoute(uname, content, project);
-    hideThinking();
-
-    if (result.error) {
-      saveAndShow(`[ERROR] ${result.error}`);
-      inputBar.enable();
-      inputBar.focus();
-      return;
-    }
-
-    const routes = result.routes || [];
-    if (!routes.length) {
-      saveAndShow("No recipients identified. Message stored only.");
-      inputBar.enable();
-      inputBar.focus();
-      return;
-    }
-
-    let preview = `Intent: ${result.intent}\nRoutes (${routes.length}):`;
-    for (const r of routes) {
-      preview += `\n  → ${r.recipient}: ${r.summary.slice(0, 80)}`;
-    }
-    saveAndShow(`[SEND] 路由预览:\n${preview}`);
-
-    const confirmed = await showConfirmDialog(preview, "确认发送?");
-    if (confirmed) {
-      const routeIds = routes.map(r => r.route_id);
-      const confirmResult = await confirmRoutes(uname, routeIds, project);
-      saveAndShow(`[OK] ${confirmResult.confirmed} routes confirmed and sent.`);
-
-      // Deliver to private chats
-      const senderUser = state.user!;
-      for (const r of routes) {
-        const { users } = await listUsers(project);
-        const recipient = users.find(u => u.name === r.recipient);
-        if (recipient) {
-          try {
-            const { conversation_id } = await getOrCreatePrivate(senderUser.id, recipient.id, project);
-            await sendMessage(conversation_id, senderUser.id, `[来自 ${uname} 的路由消息] ${r.summary}`, project);
-          } catch (e) { /* ok */ }
-        }
-      }
-    } else {
-      saveAndShow("[!] Discarded.");
-    }
-  } catch (e) {
-    hideThinking();
-    saveAndShow(`[ERROR] ${e}`);
-  }
-  inputBar.enable();
-  inputBar.focus();
 }
 
 async function cmdCommit(content: string): Promise<void> {
   const project = state.project!.name;
-  const uname = state.user!.name;
+  const uname = state.adminUserName!;
 
   try {
     const result = await commitKnowledge(content, uname, project);
@@ -854,7 +738,7 @@ async function cmdBuildGraph(): Promise<void> {
 
 async function cmdInbox(): Promise<void> {
   const project = state.project!.name;
-  const uname = state.user!.name;
+  const uname = state.adminUserName!;
 
   try {
     const result = await getInbox(uname, project);
@@ -910,7 +794,6 @@ async function cmdUsers(): Promise<void> {
 function cmdHelp(): void {
   saveAndShow(
     "可用命令:\n" +
-    "  /send <消息>    经LLM路由发送消息给项目成员\n" +
     "  /ask <问题>     RAG查询知识库\n" +
     "  /commit <内容>   提交知识到知识库\n" +
     "  /sync           同步当前对话至知识库\n" +
@@ -952,31 +835,3 @@ function hideThinking(): void {
   thinkingEl.style.display = "none";
 }
 
-// ── Confirm dialog ──
-
-function showConfirmDialog(text: string, title: string): Promise<boolean> {
-  return new Promise((resolve) => {
-    const overlay = document.createElement("div");
-    overlay.className = "confirm-dialog";
-    overlay.innerHTML = `
-      <div class="dialog-content">
-        <h3>${escapeHtml(title)}</h3>
-        <div class="confirm-text">${escapeHtml(text)}</div>
-        <div class="confirm-buttons">
-          <button class="btn-small" id="confirm-no">取消</button>
-          <button class="btn btn-primary" style="width:auto;display:inline-block;" id="confirm-yes">确认</button>
-        </div>
-      </div>
-    `;
-    document.body.appendChild(overlay);
-
-    overlay.querySelector("#confirm-yes")!.addEventListener("click", () => {
-      overlay.remove();
-      resolve(true);
-    });
-    overlay.querySelector("#confirm-no")!.addEventListener("click", () => {
-      overlay.remove();
-      resolve(false);
-    });
-  });
-}

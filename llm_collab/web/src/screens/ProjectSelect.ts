@@ -1,6 +1,6 @@
 import { setScreen, setProject } from "../main";
 import { state } from "../state";
-import { listProjects, createProject, selectProject } from "../api";
+import { listProjects, selectProject, getProjectConfig, getOrCreateGroup } from "../api";
 
 export function renderProjectSelect(): HTMLElement {
   const el = document.createElement("div");
@@ -44,31 +44,34 @@ export function renderProjectSelect(): HTMLElement {
 
   async function onSelect(name: string) {
     try {
+      // Select + get project config + group conversation
       await selectProject(name);
-      setProject({ name, created_at: "", description: "" });
-      setScreen("user");
+      const config = await getProjectConfig(name);
+      if ("error" in config) {
+        alert("加载项目配置失败: " + config.error);
+        return;
+      }
+      const group = await getOrCreateGroup(name);
+      if ("error" in group) {
+        alert("获取群聊失败: " + group.error);
+        return;
+      }
+      state.project = { name, created_at: "", description: "" };
+      state.simMode = config.sim_enabled;
+      state.adminUserId = config.admin_user_id;
+      state.adminUserName = config.admin_user_name;
+      state.currentConvId = group.conversation_id;
+      setScreen("chat");
     } catch (e) {
-      alert("选择项目失败: " + String(e));
+      alert("加载项目失败: " + String(e));
     }
   }
 
   async function onCreate() {
     const name = nameInput.value.trim();
     if (!name) return;
-    try {
-      const result = await createProject(name);
-      if ("error" in result) {
-        // Project exists, select it
-        await selectProject(name);
-        setProject({ name, created_at: "", description: "" });
-        setScreen("user");
-        return;
-      }
-      setProject({ name, created_at: "", description: "" });
-      setScreen("user");
-    } catch (e) {
-      alert("创建失败: " + String(e));
-    }
+    setProject({ name, created_at: "", description: "" });
+    setScreen("setup");
   }
 
   el.querySelector("#btn-create")!.addEventListener("click", onCreate);

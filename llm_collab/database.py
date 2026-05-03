@@ -41,7 +41,7 @@ def list_projects():
 
 
 def create_project(name, description=""):
-    """Create a new project DB and register it."""
+    """Create a new project DB and register it. Does NOT seed users — call seed_users() separately."""
     registry = _load_registry()
     for p in registry:
         if p["name"] == name:
@@ -52,12 +52,50 @@ def create_project(name, description=""):
         "description": description,
     })
     _save_registry(registry)
-    # Initialize the new DB
     set_project(name)
     init_db()
-    seed_users()
-    init_project_config()
     return True
+
+
+def setup_project(name, description, admin_name, sim_enabled, characters):
+    """Create a project with full setup in one call.
+
+    Args:
+        name: project name
+        description: optional description
+        admin_name: name of the admin user
+        sim_enabled: bool, whether simulator mode is enabled
+        characters: list of {name, role, persona, enabled} dicts
+
+    Returns:
+        (admin_user_id, admin_user_name)
+    """
+    if not create_project(name, description):
+        return None  # project already exists
+
+    admin_user_id = add_user(admin_name, "Admin")
+    if not admin_user_id:
+        raise RuntimeError(f"Failed to create admin user '{admin_name}'")
+
+    char_configs = []
+    if sim_enabled:
+        for ch in characters:
+            if ch.get("enabled", True):
+                uid = add_user(ch["name"], ch["role"])
+                if uid:
+                    char_configs.append({
+                        "name": ch["name"],
+                        "role": ch["role"],
+                        "persona": ch.get("persona", ""),
+                    })
+
+    init_project_config(
+        admin_user_id=admin_user_id,
+        sim_enabled=1 if sim_enabled else 0,
+        characters_json=json.dumps(char_configs, ensure_ascii=False) if char_configs else None,
+    )
+
+    return admin_user_id, admin_name
 
 
 def set_project(name):
@@ -197,17 +235,24 @@ def init_db():
     conn.close()
 
 
-def seed_users():
+def seed_users(users=None):
+    """Seed users into the project DB.
+
+    Args:
+        users: optional list of {name, role} dicts. If None, uses default 4 users
+               (导师, 老组员A/B/C) for backward compatibility.
+    """
+    if users is None:
+        users = [
+            {"name": "导师", "role": "Advisor"},
+            {"name": "老组员A", "role": "Senior Member A"},
+            {"name": "老组员B", "role": "Senior Member B"},
+            {"name": "新组员C", "role": "Junior Member C"},
+        ]
     conn = get_conn()
     c = conn.cursor()
-    users = [
-        ("导师", "Advisor"),
-        ("老组员A", "Senior Member A"),
-        ("老组员B", "Senior Member B"),
-        ("新组员C", "Junior Member C"),
-    ]
-    for name, role in users:
-        c.execute("INSERT OR IGNORE INTO users (name, role) VALUES (?, ?)", (name, role))
+    for u in users:
+        c.execute("INSERT OR IGNORE INTO users (name, role) VALUES (?, ?)", (u["name"], u["role"]))
     conn.commit()
     conn.close()
 
@@ -583,16 +628,29 @@ def set_project_config(key, value):
     conn.close()
 
 
-def init_project_config():
-    """Initialize default project config after seeding users."""
-    if get_admin() is None:
-        users = get_users()
-        if users:
-            set_project_config("admin_user_id", users[0][0])
+def init_project_config(admin_user_id=None, sim_enabled=0, characters_json=None):
+    """Initialize default project config.
+
+    Args:
+        admin_user_id: the admin user ID. If None, uses first user in DB.
+        sim_enabled: 0 or 1, whether simulator mode is enabled.
+        characters_json: JSON string of character configs for sim mode.
+    """
+    if admin_user_id is None:
+        if get_admin() is None:
+            users = get_users()
+            if users:
+                admin_user_id = users[0][0]
+    if admin_user_id is not None:
+        set_project_config("admin_user_id", admin_user_id)
     if get_project_config("auto_sync_count") is None:
-        set_project_config("auto_sync_count", 0)  # 0 = disabled
+        set_project_config("auto_sync_count", 0)
     if get_project_config("rag_mode") is None:
         set_project_config("rag_mode", "graph")
+    if get_project_config("sim_enabled") is None:
+        set_project_config("sim_enabled", sim_enabled)
+    if characters_json is not None and get_project_config("characters_config") is None:
+        set_project_config("characters_config", characters_json)
 
 
 def get_admin():

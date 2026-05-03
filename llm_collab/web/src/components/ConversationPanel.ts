@@ -29,10 +29,10 @@ export function renderConversationPanel(
   const listEl = el.querySelector("#conv-list")!;
 
   async function loadConversations(filter = ""): Promise<void> {
-    if (!state.user) return;
+    if (!state.adminUserId) return;
     const project = state.project!.name;
     try {
-      const { conversations } = await listConversations(state.user.id, project);
+      const { conversations } = await listConversations(state.adminUserId, project);
       listEl.innerHTML = "";
 
       let filtered = conversations;
@@ -92,20 +92,20 @@ export function renderConversationPanel(
   }
 
   async function newPrivate() {
-    if (!state.user) return;
-    const recipient = await showRecipientDialog(state.user.id);
+    if (!state.adminUserId) return;
+    const recipient = await showRecipientDialog(state.adminUserId);
     if (recipient) {
       const project = state.project!.name;
-      const { conversation_id } = await getOrCreatePrivate(state.user.id, recipient.id, project);
+      const { conversation_id } = await getOrCreatePrivate(state.adminUserId, recipient.id, project);
       await loadConversations();
       onSelect(conversation_id);
     }
   }
 
   async function newLLM() {
-    if (!state.user) return;
+    if (!state.adminUserId) return;
     const project = state.project!.name;
-    const { conversation_id } = await getOrCreateLLM(state.user.id, project);
+    const { conversation_id } = await getOrCreateLLM(state.adminUserId, project);
     await loadConversations();
     onSelect(conversation_id);
   }

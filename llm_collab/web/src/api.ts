@@ -1,6 +1,7 @@
 import type {
   Project, User, Conversation, ConversationFull, Message,
   Contact, SimResponse, AgentReport, AgentStatus, RouteResult, AskResult, GraphStats,
+  CharacterConfig,
 } from "./types";
 
 const BASE = "/api";
@@ -29,6 +30,12 @@ export async function createProject(name: string, description = ""): Promise<{ s
 }
 export async function selectProject(name: string): Promise<{ status: string; project: string }> {
   return req("POST", "/projects/select", { name });
+}
+export async function setupProject(body: { name: string; admin_name: string; sim_enabled: boolean; characters: CharacterConfig[] }): Promise<{ status: string; project: string; conversation_id: number; admin_user_id: number; admin_user_name: string } | { error: string }> {
+  return req("POST", "/projects/setup", body);
+}
+export async function getProjectConfig(name: string): Promise<{ sim_enabled: boolean; admin_user_id: number; admin_user_name: string } | { error: string }> {
+  return req("GET", `/projects/${encodeURIComponent(name)}/config`);
 }
 
 // ── Users ──
