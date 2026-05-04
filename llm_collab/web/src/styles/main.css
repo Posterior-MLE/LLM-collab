@@ -18,46 +18,46 @@
 }
 
 /* ═══════════════════════════════════════════════════════
-   LIGHT THEME (default) — White · Orange
+   LIGHT THEME (default) — White · Orange · Cyan
    ═══════════════════════════════════════════════════════ */
 :root {
-  --bg-deepest:    #fafaf8;
-  --bg-deep:       #f6f3ee;
-  --bg-base:       #fefefd;
+  --bg-deepest:    #f8fafa;
+  --bg-deep:       #f1f4f4;
+  --bg-base:       #fefefe;
   --bg-raised:     #ffffff;
-  --bg-surface:    #fef8f1;
-  --bg-overlay:    #fdf0e1;
+  --bg-surface:    #f4f8f8;
+  --bg-overlay:    #eaf1f1;
 
   --amber:         #e8780a;
-  --amber-dim:     #c45e00;
+  --amber-dim:     #c55d00;
   --amber-glow:    rgba(232, 120, 10, 0.15);
-  --teal:          #0f8a7a;
-  --teal-dim:      #0a695c;
-  --teal-glow:     rgba(15, 138, 122, 0.10);
+  --teal:          #0d9393;
+  --teal-dim:      #097070;
+  --teal-glow:     rgba(13, 147, 147, 0.10);
   --rose:          #d43d5e;
   --rose-dim:      #b01e40;
 
-  --text-primary:  #1c1c1c;
-  --text-secondary:#7a7268;
-  --text-muted:    #b8afa4;
+  --text-primary:  #191c1c;
+  --text-secondary:#697272;
+  --text-muted:    #a8b0b0;
   --text-accent:   var(--amber);
 
   --border-subtle: rgba(0, 0, 0, 0.06);
   --border-mid:    rgba(0, 0, 0, 0.10);
-  --border-accent: rgba(232, 120, 10, 0.28);
+  --border-accent: rgba(13, 147, 147, 0.30);
 
-  --bubble-self:   #fef6ed;
-  --bubble-self-border: rgba(232, 120, 10, 0.22);
+  --bubble-self:   #edf7f7;
+  --bubble-self-border: rgba(13, 147, 147, 0.28);
   --bubble-other:  #ffffff;
   --bubble-other-border: rgba(0, 0, 0, 0.08);
-  --bubble-kb:     #fef9f0;
+  --bubble-kb:     #fef8f0;
   --bubble-kb-border: rgba(232, 120, 10, 0.22);
-  --bubble-contact:#fef8f1;
-  --bubble-contact-border: rgba(232, 120, 10, 0.30);
+  --bubble-contact:#f1f8f8;
+  --bubble-contact-border: rgba(13, 147, 147, 0.32);
 
   --shadow-card:       0 1px 4px rgba(0, 0, 0, 0.04), 0 4px 16px rgba(0, 0, 0, 0.03);
   --shadow-glow-amber: 0 0 24px rgba(232, 120, 10, 0.16);
-  --shadow-glow-teal:  0 0 24px rgba(15, 138, 122, 0.08);
+  --shadow-glow-teal:  0 0 24px rgba(13, 147, 147, 0.09);
 
   --dialog-backdrop: rgba(0, 0, 0, 0.12);
   --body-bg-dots:   0.025;
@@ -555,7 +555,7 @@ h3 { font-family: var(--font-body); font-size: 1rem; font-weight: 500; }
   font-weight: 600; white-space: nowrap;
 }
 .agent-log-badge--running { background: #fef3c7; color: #92400e; }
-.agent-log-badge--done    { background: #d1fae5; color: #065f46; }
+.agent-log-badge--done    { background: #d1f7f7; color: #097070; }
 .agent-log-badge--error   { background: #fee2e2; color: #991b1b; }
 
 .agent-log-name {
@@ -593,14 +593,14 @@ h3 { font-family: var(--font-body); font-size: 1rem; font-weight: 500; }
 }
 .agent-log-msg--user .agent-log-label { color: var(--amber-dim); }
 .agent-log-msg--assistant .agent-log-label { color: var(--teal); }
-.agent-log-msg--reasoning .agent-log-label { color: #7c3aed; }
-.agent-log-msg--tool .agent-log-label { color: #6d28d9; }
+.agent-log-msg--reasoning .agent-log-label { color: var(--teal); }
+.agent-log-msg--tool .agent-log-label { color: #0d8080; }
 .agent-log-msg--step .agent-log-label { color: var(--text-muted); font-size: 0.65rem; }
-.agent-log-msg--agent .agent-log-label { color: #0891b2; }
+.agent-log-msg--agent .agent-log-label { color: var(--teal); }
 .agent-log-msg--subtask .agent-log-label { color: #ea580c; }
 .agent-log-msg--retry .agent-log-label { color: #dc2626; }
 .agent-log-msg--snapshot .agent-log-label { color: var(--text-muted); }
-.agent-log-msg--patch .agent-log-label { color: #059669; }
+.agent-log-msg--patch .agent-log-label { color: #0d8080; }
 
 .agent-log-msg pre {
   margin: 0; padding: 6px 10px; border-radius: var(--radius-sm);

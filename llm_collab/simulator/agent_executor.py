@@ -21,6 +21,9 @@ class AgentExecutor:
         self._task_states: dict[str, dict] = {}   # character_name → live state
         self._lock = threading.Lock()
         self._base_workspace = None
+        # Per-character tracking to avoid duplication across reused sessions
+        self._task_msg_base: dict[str, int] = {}      # character_name → session msg count at task start
+        self._last_context_count: dict[str, int] = {}  # character_name → number of context msgs last sent
 
     def set_workspace(self, base_dir):
         self._base_workspace = os.path.abspath(base_dir)
@@ -38,45 +41,62 @@ class AgentExecutor:
         if sid is not None:
             return sid
 
-        with self._lock:
-            # Double-check inside lock
-            sid = self._sessions.get(character_name)
-            if sid is not None:
-                return sid
+        char_dir = self._char_dir(character_name)
+        session_file = os.path.join(char_dir, "session.json")
 
-            char_dir = self._char_dir(character_name)
-
-            session_file = os.path.join(char_dir, "session.json")
-            if os.path.exists(session_file):
-                try:
-                    with open(session_file, "r", encoding="utf-8") as f:
-                        stored = json.load(f)
-                    stored_id = stored.get("session_id")
-                    if stored_id:
-                        try:
-                            self.client.session.retrieve(stored_id)
-                            self.client.session.update(stored_id, directory=char_dir)
-                            self._sessions[character_name] = stored_id
-                            return stored_id
-                        except Exception:
-                            pass
-                except Exception:
-                    pass
-
-            session = self.client.session.create(
-                directory=char_dir,
-                managed_by="sdk",
-                title=f"Sim-{character_name}",
-            )
-            self._sessions[character_name] = session.id
-
+        # Try restoring a persisted session OUTSIDE the lock (I/O only)
+        restored_id = None
+        if os.path.exists(session_file):
             try:
-                with open(session_file, "w", encoding="utf-8") as f:
-                    json.dump({"session_id": session.id, "character": character_name}, f)
+                with open(session_file, "r", encoding="utf-8") as f:
+                    stored = json.load(f)
+                stored_id = stored.get("session_id")
+                if stored_id:
+                    try:
+                        self.client.session.retrieve(stored_id)
+                        self.client.session.update(stored_id, directory=char_dir)
+                        restored_id = stored_id
+                    except Exception:
+                        pass
             except Exception:
                 pass
 
-            return session.id
+        if restored_id is not None:
+            with self._lock:
+                # Double-check: another thread might have created it while we were doing I/O
+                existing = self._sessions.get(character_name)
+                if existing is not None:
+                    return existing
+                self._sessions[character_name] = restored_id
+                return restored_id
+
+        # Create new session OUTSIDE the lock (network call)
+        session = self.client.session.create(
+            directory=char_dir,
+            managed_by="sdk",
+            title=f"Sim-{character_name}",
+        )
+
+        with self._lock:
+            # Double-check: another thread might have created it while we were doing I/O
+            existing = self._sessions.get(character_name)
+            if existing is not None:
+                # Another thread beat us — try to clean up the duplicate session
+                try:
+                    self.client.session.delete(session.id)
+                except Exception:
+                    pass
+                return existing
+            self._sessions[character_name] = session.id
+
+        # Persist outside lock
+        try:
+            with open(session_file, "w", encoding="utf-8") as f:
+                json.dump({"session_id": session.id, "character": character_name}, f)
+        except Exception:
+            pass
+
+        return session.id
 
     # ── Live task state for UI monitoring ──
 
@@ -85,7 +105,7 @@ class AgentExecutor:
         with self._lock:
             return self._task_states.get(character_name)
 
-    def execute_task_async(self, character_name, task, timeout=600):
+    def execute_task_async(self, character_name, task, timeout=600, persona="", context=None):
         """Start agent execution in a background thread.
 
         Returns immediately. Use get_task_state() to poll progress.
@@ -105,7 +125,7 @@ class AgentExecutor:
 
         def _run():
             try:
-                self._execute_sync(character_name, task, timeout)
+                self._execute_sync(character_name, task, timeout, persona, context)
             except Exception as e:
                 with self._lock:
                     if character_name in self._task_states:
@@ -115,28 +135,65 @@ class AgentExecutor:
         t = threading.Thread(target=_run, daemon=True)
         t.start()
 
-    def _execute_sync(self, character_name, task, timeout):
+    def _execute_sync(self, character_name, task, timeout, persona="", context=None):
         """Synchronous execution — called inside the background thread."""
         session_id = self._get_or_create_session(character_name)
         char_dir = self._char_dir(character_name)
 
         print(f"[Agent] {character_name}: session={session_id}, dir={char_dir}")
 
+        # ── Record session message baseline BEFORE sending so extraction
+        #     only picks up messages from this task (not prior rounds) ──
+        try:
+            items = self.client.session.message.list(session_id)
+            item_list = list(items) if items else []
+            with self._lock:
+                self._task_msg_base[character_name] = len(item_list)
+        except Exception:
+            with self._lock:
+                self._task_msg_base[character_name] = 0
+
         with self._lock:
             self._task_states[character_name]["session_id"] = session_id
             self._task_states[character_name]["status"] = "running"
 
+        # ── Build persona block ──
+        persona_block = f"## 你的身份与角色\n{persona}\n\n" if persona else ""
+
+        # ── Build incremental context block ──
+        # Session is reused across tasks; previous prompts already contain
+        # earlier chat history. Only send messages the agent hasn't seen yet.
+        context_block = ""
+        if context:
+            prev_count = self._last_context_count.get(character_name, 0)
+            new_msgs = context[prev_count:]  # only the delta
+            if new_msgs:
+                lines = []
+                for m in new_msgs:
+                    name = m.get("name", "?")
+                    msg = m.get("message", "")
+                    lines.append(f"[{name}]: {msg}")
+                if lines:
+                    context_block = "## 对话上下文（聊天记录 · 新增部分）\n" + "\n".join(lines) + "\n\n"
+            # Update the high-water mark
+            self._last_context_count[character_name] = len(context)
+            print(f"[Agent] {character_name}: context total={len(context)}, prev_count={prev_count}, delta={len(new_msgs)}")
+
         full_task = (
             f"你的工作目录是: {char_dir}\n"
             f"请在这个目录下完成所有文件操作。\n\n"
-            f"{task}\n\n"
+            f"{persona_block}"
+            f"{context_block}"
+            f"## 你当前需要执行的任务\n{task}\n\n"
             f"───\n"
             f"任务完成后，请提供一份详细总结，包含以下内容：\n"
             f"1. 你创建或修改了哪些文件，做了什么改动\n"
             f"2. 关键结果、数据或输出\n"
             f"3. 遇到的问题以及如何解决的（如有）\n"
             f"4. 结论或建议\n"
-            f"请用中文撰写，要具体、有细节，不要只是泛泛而谈。"
+            f"请用中文撰写，要具体、有细节，不要只是泛泛而谈。\n\n"
+            f"【重要】当你完全完成所有工作（包括总结）后，请在最后一行单独输出 [TASK_COMPLETE]。"
+            f"不要在思考过程、工具调用、或任何中间步骤中使用此标记，仅在所有内容输出完毕后使用。"
         )
 
         self.client.session.send_async_message(
@@ -273,18 +330,37 @@ class AgentExecutor:
         with self._lock:
             self._task_states[character_name]["messages"] = messages
 
-    def _wait_for_result(self, character_name, session_id, timeout):
-        """Poll session status until idle, updating live messages each cycle.
+    # ── Status constants per OpenCode SDK SessionStatusDetail ──
+    _ACTIVE_STATES = frozenset({"running", "pending", "thinking", "started", "starting"})
+    _TERMINAL_STATES = frozenset({"idle", "error", "aborted"})
 
-        Every SDK call runs inside a daemon thread with a hard join() timeout
-        so a hung HTTP request can never block the deadline check.
+    def _get_session_status(self, session_id):
+        """Retrieve SessionStatusDetail from the OpenCode SDK.
 
-        Two timeout layers:
-        - *hard deadline* (default 300s): absolute maximum wait time
-        - *stale timeout* (default 90s): if no new messages appear for this
-          long, the agent is considered stuck and we return the best text we have
+        Returns (status_type: str, status_dict: dict). On failure returns (None, {}).
         """
-        deadline = time.time() + min(timeout, 300)
+        try:
+            status = self.client.session.status.retrieve(session_id)
+            status_dict = status.model_dump() if hasattr(status, "model_dump") else status
+            stype = status_dict.get("type", "")
+            return stype, status_dict
+        except Exception:
+            return None, {}
+
+    def _wait_for_result(self, character_name, session_id, timeout):
+        """Poll session status using the SDK's SessionStatusDetail endpoint.
+
+        Uses GET /session/{id}/status as the authoritative signal:
+        - Active states (running, pending, thinking, started) → continue polling
+        - Terminal states:
+            - idle → extract and return assistant text
+            - error/aborted → return error info
+
+        Two safety nets:
+        - *stale timeout* (100s): no new messages AND session not active → assume stuck
+        - *hard deadline*: overall time cap
+        """
+        deadline = time.time() + timeout
         poll_interval = 3
         stale_timeout = 60
         stale_since = None
@@ -295,7 +371,8 @@ class AgentExecutor:
             prev_count = len(
                 self._task_states.get(character_name, {}).get("messages", [])
             )
-            # ── One poll cycle, fully thread-protected ──
+
+            # ── One poll cycle ──
             done_text = self._poll_cycle(character_name, session_id, cycle_timeout=10)
             if done_text:
                 return done_text
@@ -303,17 +380,26 @@ class AgentExecutor:
             curr_count = len(
                 self._task_states.get(character_name, {}).get("messages", [])
             )
-            if curr_count != prev_count:
-                stale_since = None          # new messages → reset staleness
-            elif stale_since is None:
-                stale_since = time.time()   # start counting
 
+            # ── Staleness: message count unchanged? ──
+            if curr_count != prev_count:
+                stale_since = None
+            elif stale_since is None:
+                stale_since = time.time()
+
+            # ── Stale threshold reached → consult session status as ground truth ──
             if stale_since and (time.time() - stale_since) >= stale_timeout:
-                with self._lock:
-                    if character_name in self._task_states:
-                        self._task_states[character_name]["status"] = "done"
-                last_text = self._poll_cycle_extract_text(session_id)
-                return last_text or "[Agent] 长时间无新输出，任务可能已卡死。"
+                stype, _ = self._get_session_status(session_id)
+                if stype in self._ACTIVE_STATES or stype is None:
+                    # Session still working (e.g. deep thinking) or unreachable
+                    stale_since = None
+                else:
+                    # Truly stuck — session is idle/error/aborted but no extractable text
+                    with self._lock:
+                        if character_name in self._task_states:
+                            self._task_states[character_name]["status"] = "done"
+                    result_text = self._extract_text_with_timeout(session_id, character_name)
+                    return result_text or "[Agent] 长时间无新输出，任务可能已卡死。"
 
             time.sleep(poll_interval)
 
@@ -322,31 +408,44 @@ class AgentExecutor:
             if character_name in self._task_states:
                 self._task_states[character_name]["status"] = "timeout"
 
-        last_text = self._poll_cycle_extract_text(session_id)
-        if last_text:
-            return last_text
+        result_text = self._extract_text_with_timeout(session_id, character_name)
+        if result_text:
+            return result_text
         return "[Agent 超时] 任务执行超过时间限制，未能完成。"
 
     def _poll_cycle(self, character_name, session_id, cycle_timeout):
-        """Snapshot + status check + text extraction in one cancellable thread.
+        """One cycle: snapshot + content-based completion + status fallback.
 
-        Returns the final assistant text if the agent is idle, None otherwise.
-        If the thread does not finish within *cycle_timeout* seconds it is
-        abandoned (daemon) and the poll loop keeps spinning.
+        Content check runs FIRST (not gated by status), so [TASK_COMPLETE]
+        always triggers exit regardless of what SessionStatusDetail reports.
         """
+        COMPLETION_MARKER = "[TASK_COMPLETE]"
         result = [None]
 
         def _cycle():
             try:
                 self._snapshot_session_messages(character_name, session_id)
-                status = self.client.session.status.retrieve(session_id)
-                status_dict = status.model_dump() if hasattr(status, "model_dump") else status
-                if status_dict.get("type") == "idle":
-                    text = self._extract_all_assistant_text(session_id)
-                    if text:
-                        result[0] = text
-            except Exception:
-                pass
+                stype, _ = self._get_session_status(session_id)
+
+                # ── Path 1: content-based (always checked, highest priority) ──
+                text = self._extract_all_assistant_text(session_id, character_name)
+                if text and COMPLETION_MARKER in text:
+                    tail = text[-300:]
+                    if COMPLETION_MARKER in tail:
+                        clean = text.replace(COMPLETION_MARKER, "").strip()
+                        result[0] = clean if clean else "[Agent 已完成]"
+                        print(f"[Agent] {character_name}: content-based exit (marker found, status={stype})")
+                        return
+
+                # ── Path 2: status-based ──
+                if stype == "idle":
+                    result[0] = text or "[Agent 已完成，无文本输出]"
+                elif stype == "error":
+                    result[0] = f"[Agent 执行错误] session 状态为 error"
+                elif stype == "aborted":
+                    result[0] = f"[Agent 已中止] session 被中止"
+            except Exception as e:
+                print(f"[Agent] {character_name}: poll cycle error: {e}")
 
         t = threading.Thread(target=_cycle, daemon=True)
         t.start()
@@ -355,13 +454,17 @@ class AgentExecutor:
             print(f"[Agent] {character_name}: poll cycle timed out after {cycle_timeout}s")
         return result[0]
 
-    def _poll_cycle_extract_text(self, session_id):
-        """Extract text with timeout — used for the final attempt after deadline."""
+    def _extract_text_with_timeout(self, session_id, character_name=None):
+        """Call _extract_all_assistant_text with a 5s thread timeout.
+
+        Returns assistant output from the current task (scoped by _task_msg_base).
+        Returns None on timeout/error.
+        """
         result = [None]
 
         def _run():
             try:
-                result[0] = self._extract_all_assistant_text(session_id)
+                result[0] = self._extract_all_assistant_text(session_id, character_name)
             except Exception:
                 pass
 
@@ -370,23 +473,40 @@ class AgentExecutor:
         t.join(5)
         return result[0]
 
-    def _extract_all_assistant_text(self, session_id):
-        """Extract the final assistant response text from the session messages.
+    def _extract_all_assistant_text(self, session_id, character_name=None):
+        """Extract assistant output from session messages, scoped to the current task.
 
-        Collects text/reasoning parts from all assistant-role MessageListResponseItems,
-        returns everything after the first text (which is the user's prompt).
+        Uses _task_msg_base to skip messages from prior task rounds (session reuse).
+        Collects text, reasoning, and tool outputs. Skips the user prompt.
+        Returns None only when there is genuinely no assistant content to report.
         """
         try:
             items = self.client.session.message.list(session_id)
+            item_list = list(items) if items else []
+
+            start_idx = 0
+            if character_name:
+                start_idx = self._task_msg_base.get(character_name, 0)
+
             texts = []
-            for item in items:
+            for item in item_list[start_idx:]:
                 d = item.model_dump() if hasattr(item, "model_dump") else item
                 info = d.get("info", {})
                 role = info.get("role", "unknown")
                 parts = d.get("parts", [])
                 for p in parts:
-                    if p.get("type") in ("text", "reasoning") and p.get("text"):
+                    ptype = p.get("type", "")
+                    if ptype in ("text", "reasoning") and p.get("text"):
                         texts.append((role, p["text"]))
+                    elif ptype == "tool":
+                        state = p.get("state", {})
+                        tool_name = p.get("tool", "?")
+                        tool_status = state.get("status", "?")
+                        tool_output = state.get("output", "")
+                        if tool_output:
+                            texts.append((role, f"[工具 {tool_name}({tool_status}): {str(tool_output)[:2000]}]"))
+                        elif tool_status == "completed":
+                            texts.append((role, f"[工具 {tool_name} 执行完成]"))
             # First text is always the user prompt; return everything after it
             if len(texts) > 1:
                 return "\n".join(t[1] for t in texts[1:])
@@ -418,6 +538,8 @@ class AgentExecutor:
                 pass
         self._sessions.clear()
         self._task_states.clear()
+        self._task_msg_base.clear()
+        self._last_context_count.clear()
 
 
 # ── Singleton ──

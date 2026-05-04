@@ -240,28 +240,30 @@ def judge_knowledge_value(sender_name, content, context=None, project_name=None)
     """
     project_hint = f"当前项目是「{project_name}」。请判断这条消息是否包含与该项目相关的有价值信息。" if project_name else ""
 
-    system = f"""你是项目的知识管理员。判断这条消息是否提供了**关于本项目**的有价值信息，值得存入知识库。
+    system = f"""你是项目的知识管理员。判断这条消息是否包含**与项目相关的有用信息**，值得存入知识库以便日后检索。
 
 {project_hint}
 
-核心判断标准：这条消息是否向阅读者传递了关于本项目的实质性认知？阅读者能否从中获得他之前不知道的项目相关信息？
+核心原则：这条消息对项目成员以后回顾时有参考价值吗？宽松判断，宁多勿少。
 
 值得存储（输出 YES）：
-- 关于本项目的实验数据、指标、测试结果
-- 与本项目相关的技术方案、配置、操作流程
-- 项目中的决策、结论、发现、洞察
-- 对项目中具体问题的分析、诊断、解决方案
-- 项目成员贡献的领域知识或专业判断
-- 项目进展中的关键节点、里程碑、成果总结
+- 实验数据、指标、测试结果、性能数据
+- 人员职责、分工、任务分配信息
+- 技术方案、配置、操作流程、代码片段
+- 对问题的分析、诊断思路、解决方案
+- 项目决策、结论、发现、洞察
+- 项目进展、关键节点、里程碑
+- 技术讨论、建议、有见地的观点
+- 对他人问题的解答或补充
+- 包含具体信息的工作汇报或进度更新
+- 与项目相关的任何信息性内容
 
 不值得存储（输出 NO）：
-- 问候、闲聊、客套话
-- 纯提问（没有附带答案或信息）
-- 模糊的观点、猜测、没有依据的推断
+- 纯问候、闲聊、客套话、表情
+- 没有附带信息的纯提问
 - 命令语法（如 /ask、/sync 等指令）
-- 仅表示同意或复述他人已说过的内容
-- 与前面消息重复的冗余信息
-- 与项目无关的通用话题
+- 仅表示同意（如"好的""收到""OK"）
+- 与前面消息完全重复的冗余信息
 
 输出 ONLY 一个词：YES 或 NO。"""
 
@@ -275,7 +277,12 @@ def judge_knowledge_value(sender_name, content, context=None, project_name=None)
         user = f"Sender: {sender_name}\nMessage: {content}"
 
     try:
-        result = chat(system, user, temperature=0.1)
-        return result.strip().upper().startswith("YES")
-    except Exception:
+        result = chat(system, user, temperature=1)
+        verdict = result.strip().upper().startswith("YES")
+        label = "STORE" if verdict else "SKIP"
+        preview = content[:60].replace("\n", " ") + ("…" if len(content) > 60 else "")
+        print(f"[Judge] {label} | {sender_name}: {preview}")
+        return verdict
+    except Exception as e:
+        print(f"[Judge] FAIL | {sender_name}: {e}")
         return False

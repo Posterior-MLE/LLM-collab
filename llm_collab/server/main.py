@@ -2,6 +2,7 @@
 
 import sys
 import os
+from urllib.parse import unquote
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(__file__)))
 
@@ -28,7 +29,7 @@ async def set_project_from_header(request: Request, call_next):
     project = request.headers.get("x-project")
     if project:
         try:
-            db.set_project(project)
+            db.set_project(unquote(project))
         except Exception:
             pass
     response = await call_next(request)

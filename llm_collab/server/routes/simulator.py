@@ -32,6 +32,8 @@ class AgentExecuteBody(BaseModel):
     character_name: str
     task: str
     workspace: str = ""
+    persona: str = ""
+    context: Optional[list[dict]] = None
 
 
 @router.post("/sim/group")
@@ -80,7 +82,11 @@ def agent_execute(body: AgentExecuteBody):
         executor = get_executor()
         if body.workspace:
             executor.set_workspace(body.workspace)
-        executor.execute_task_async(body.character_name, body.task)
+        executor.execute_task_async(
+            body.character_name, body.task,
+            persona=body.persona,
+            context=body.context,
+        )
         return {"status": "started", "character_name": body.character_name}
     except Exception as e:
         return {"error": str(e)}

@@ -8,7 +8,7 @@ const BASE = "/api";
 
 async function req<T>(method: string, path: string, body?: unknown, project?: string): Promise<T> {
   const headers: Record<string, string> = { "Content-Type": "application/json" };
-  if (project) headers["x-project"] = project;
+  if (project) headers["x-project"] = encodeURIComponent(project);
   const res = await fetch(BASE + path, {
     method,
     headers,
@@ -102,8 +102,8 @@ export async function simPrivate(charName: string, persona: string, history: { n
 export async function simAgentReport(charName: string, persona: string, task: string, result: string, context: { name: string; message: string }[] | null, project: string): Promise<{ report: AgentReport } | { error: string }> {
   return req("POST", "/sim/agent-report", { character_name: charName, persona, task, result, context }, project);
 }
-export async function simAgentExecute(charName: string, task: string, workspace: string, project: string): Promise<{ status: string; character_name: string } | { error: string }> {
-  return req("POST", "/sim/agent-execute", { character_name: charName, task, workspace }, project);
+export async function simAgentExecute(charName: string, task: string, workspace: string, persona: string, context: { name: string; message: string }[] | null, project: string): Promise<{ status: string; character_name: string } | { error: string }> {
+  return req("POST", "/sim/agent-execute", { character_name: charName, task, workspace, persona, context }, project);
 }
 export async function simAgentStatus(charName: string, project: string): Promise<AgentStatus | { status: string; messages: [] }> {
   return req("GET", `/sim/agent-status/${encodeURIComponent(charName)}`, undefined, project);

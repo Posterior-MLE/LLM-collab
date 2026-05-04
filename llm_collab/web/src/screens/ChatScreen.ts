@@ -268,7 +268,7 @@ function runAgentTasksParallel(
       let taskResult: string;
       try {
         const workspace = `projects/${state.project!.name}`;
-        const startResult = await simAgentExecute(name, taskDesc, workspace, project);
+        const startResult = await simAgentExecute(name, taskDesc, workspace, persona, history, project);
         if ("error" in startResult) {
           taskResult = `[Agent 启动失败: ${startResult.error}]`;
           logHandle.setStatus("error", startResult.error);
@@ -489,7 +489,7 @@ async function triggerPrivateSim(): Promise<void> {
       let taskResult: string;
       try {
         const workspace = `projects/${project}`;
-        const startResult = await simAgentExecute(characterName, taskDesc, workspace, project);
+        const startResult = await simAgentExecute(characterName, taskDesc, workspace, persona, history, project);
         if ("error" in startResult) {
           taskResult = `[Agent 启动失败: ${startResult.error}]`;
           logHandle.setStatus("error", startResult.error);

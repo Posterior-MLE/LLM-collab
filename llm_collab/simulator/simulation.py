@@ -47,7 +47,7 @@ def simulate_responses(history, advisor_message, characters=None):
 
 另外，如果某条回复中包含值得记录的事实信息（如实验数据、结论、进展、决策等），请在 "knowledge" 字段中提取一句简洁的知识摘要；否则设为 null。知识的提交是非常严格的，请在拥有十足的把握的情况下再进行提交。
 
-重要：你扮演的角色具备真正的编程和实验执行能力。如果导师要求执行编程任务、实验、数据分析、文件操作或联网搜索等，你应该设置 agent_task 字段来描述具体任务，并且你给出的agent_task必须包含能正确完成任务的所有信息（因为完成该任务的agent不具备你拥有的上下文知识）。message 作为执行前的过渡语（如"我来做这个..."）。不需要执行任务时 agent_task 设为 null。
+重要：你扮演的角色具备真正的编程和实验执行能力。如果导师要求执行编程任务、实验、数据分析、文件操作或联网搜索等，你应该设置 agent_task 字段来描述具体任务，并且你给出的agent_task必须包含能正确完成任务的所有信息。message 作为执行前的过渡语（如"我来做这个..."）。不需要执行任务时 agent_task 设为 null。
 
 输出纯 JSON 数组：
 [{{"name": "...", "message": "...", "knowledge": "事实摘要或null", "agent_task": null}}, ...]
@@ -96,7 +96,7 @@ def simulate_single_response(character_name, persona, history, user_message):
 
 如果回复中包含值得记录的事实信息（如实验数据、结论、进展、决策等），请在 "knowledge" 字段中提取一句简洁的知识摘要；否则设为 null。知识的提交是非常严格的，请在拥有十足的把握的情况下再进行提交。
 
-重要：你扮演的角色具备真正的编程和实验执行能力。如果导师要求执行编程任务、实验、数据分析、文件操作或联网搜索等，你应该设置 agent_task 字段来描述具体任务，并且你给出的agent_task必须包含能正确完成任务的所有信息（因为完成该任务的agent不具备你拥有的上下文知识），message 作为执行前的过渡语（如"我来处理这个..."）。不需要执行任务时 agent_task 设为 null。
+重要：你扮演的角色具备真正的编程和实验执行能力。如果导师要求执行编程任务、实验、数据分析、文件操作或联网搜索等，你应该设置 agent_task 字段来描述具体任务，并且你给出的agent_task必须包含能正确完成任务的所有信息，message 作为执行前的过渡语（如"我来处理这个..."）。不需要执行任务时 agent_task 设为 null。
 
 输出纯 JSON，不要包含其他文字：
 {{"name": "{character_name}", "message": "你的回复内容", "knowledge": null, "agent_task": null}}

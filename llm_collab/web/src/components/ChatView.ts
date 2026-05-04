@@ -7,6 +7,9 @@ export class AgentLogHandle {
   private statusEl: HTMLElement;
   private badgeEl: HTMLElement;
   private expanded = false;
+  private _terminal = false;
+
+  get isActive(): boolean { return !this._terminal; }
 
   constructor(characterName: string, task: string) {
     this.el = document.createElement("div");
@@ -158,10 +161,12 @@ export class AgentLogHandle {
       case "done":
         this.badgeEl.textContent = "✅ 完成";
         this.badgeEl.className = "agent-log-badge agent-log-badge--done";
+        this._terminal = true;
         break;
       case "error":
         this.badgeEl.textContent = "❌ 失败";
         this.badgeEl.className = "agent-log-badge agent-log-badge--error";
+        this._terminal = true;
         if (error) {
           this.statusEl.textContent = error.slice(0, 80);
         }
@@ -169,6 +174,7 @@ export class AgentLogHandle {
       case "timeout":
         this.badgeEl.textContent = "⏰ 超时";
         this.badgeEl.className = "agent-log-badge agent-log-badge--error";
+        this._terminal = true;
         break;
     }
   }
@@ -182,6 +188,7 @@ export class ChatView {
   private el: HTMLElement;
   private scrollEl: HTMLElement;
   private onContactClick: ((contact: Contact) => void) | null;
+  private _agentLogs: Map<string, AgentLogHandle> = new Map();
 
   constructor(onContactClick?: (contact: Contact) => void) {
     this.onContactClick = onContactClick || null;
@@ -204,6 +211,8 @@ export class ChatView {
     currentUserId: number,
     onContactClick?: (contact: Contact) => void,
   ): void {
+    // Preserve active agent log handles across clear
+    const activeLogs = [...this._agentLogs.values()].filter(h => h.isActive);
     this.clear();
     for (const m of messages) {
       const content = m.content;
@@ -224,6 +233,10 @@ export class ChatView {
         const isSelf = m.sender_id === currentUserId;
         this.addMessage(m.sender_name, content, isSelf);
       }
+    }
+    // Re-attach active agent log panels that survived the clear
+    for (const handle of activeLogs) {
+      this.el.appendChild(handle.getElement());
     }
   }
 
@@ -306,7 +319,13 @@ export class ChatView {
   }
 
   addAgentLog(characterName: string, task: string): AgentLogHandle {
+    // Remove previous terminal log for same character if any
+    const prev = this._agentLogs.get(characterName);
+    if (prev && !prev.isActive) {
+      this._agentLogs.delete(characterName);
+    }
     const handle = new AgentLogHandle(characterName, task);
+    this._agentLogs.set(characterName, handle);
     this.el.appendChild(handle.getElement());
     this.scrollToBottom();
     return handle;
