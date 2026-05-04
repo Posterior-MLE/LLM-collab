@@ -258,7 +258,7 @@ Output ONLY valid JSON: {"label": "domain name", "summary": "one sentence summar
 
 # ── Contact recommendation ──
 
-def recommend_contacts(question, top_k=5):
+def recommend_contacts(question, top_k=5, exclude_name=None):
     """Core: recommend contacts based on knowledge graph evidence.
 
     Scoring:
@@ -315,6 +315,8 @@ def recommend_contacts(question, top_k=5):
 
     results = []
     for name, score in sorted_names[:top_k]:
+        if exclude_name and name == exclude_name:
+            continue
         user = db.get_user_by_name(name)
         if not user:
             continue
@@ -355,8 +357,8 @@ def graph_answer_question(question, user_name):
         team = db.get_users()
         result = llm.answer_query(question, user_name, formatted, team_members=team)
 
-        # Replace contacts with graph-based recommendations
-        graph_contacts = recommend_contacts(question)
+        # Replace contacts with graph-based recommendations (exclude asker)
+        graph_contacts = recommend_contacts(question, exclude_name=user_name)
         # Merge: keep LLM contacts that overlap with graph, prefer graph evidence
         llm_contacts = result.get("suggested_contacts", [])
         merged_contacts = _merge_contacts(llm_contacts, graph_contacts)
@@ -370,8 +372,8 @@ def graph_answer_question(question, user_name):
             "suggested_contacts": merged_contacts,
         }
 
-    # No knowledge found → pure graph recommendation
-    graph_contacts = recommend_contacts(question)
+    # No knowledge found → pure graph recommendation (exclude asker)
+    graph_contacts = recommend_contacts(question, exclude_name=user_name)
     if graph_contacts:
         contact_list = ", ".join(c["name"] for c in graph_contacts)
         return {

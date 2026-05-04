@@ -4,7 +4,7 @@ import { ChatView, AgentLogHandle } from "../components/ChatView";
 import { InputBar } from "../components/InputBar";
 import {
   sendMessage, getConversation, getMessages,
-  getOrCreateGroup,
+  getOrCreateGroup, getOrCreatePrivate,
   llmAsk, llmChat, suggestContacts,
   commitKnowledge, syncConversation, getInbox,
   listKnowledge, getGraphStats, buildGraph, getConfig, setConfig,
@@ -20,6 +20,8 @@ let convPanelEl: HTMLElement;
 let headerEl: HTMLElement;
 let thinkingEl: HTMLElement;
 let currentConvType = "group";
+let onContactClick: ((contact: Contact) => void) | null = null;
+const _abortedAgents: Set<string> = new Set();
 
 export function renderChatScreen(): HTMLElement {
   const el = document.createElement("div");
@@ -36,7 +38,26 @@ export function renderChatScreen(): HTMLElement {
   headerEl.className = "chat-header";
   headerEl.textContent = "";
 
-  chatView = new ChatView();
+  onContactClick = async (contact: Contact) => {
+    const project = state.project!.name;
+    const uid = state.adminUserId!;
+    try {
+      const { users } = await listUsers(project);
+      const target = users.find(u => u.name === contact.name);
+      if (!target) {
+        saveAndShow(`[ERROR] 未找到用户: ${contact.name}`);
+        return;
+      }
+      const { conversation_id } = await getOrCreatePrivate(uid, target.id, project);
+      state.currentConvId = conversation_id;
+      loadConversation();
+      refreshConvPanel();
+    } catch (e) {
+      saveAndShow(`[ERROR] 创建私聊失败: ${e}`);
+    }
+  };
+
+  chatView = new ChatView(onContactClick);
   const chatViewEl = chatView.getElement();
 
   // Thinking indicator
@@ -94,7 +115,7 @@ async function loadConversation(): Promise<void> {
     headerEl.textContent = title;
 
     chatView.clear();
-    chatView.loadMessages(conv.messages, state.adminUserId!);
+    chatView.loadMessages(conv.messages, state.adminUserId!, onContactClick || undefined);
   } catch (e) {
     console.error("Load conversation failed:", e);
   }
@@ -190,7 +211,7 @@ async function triggerGroupSim(): Promise<void> {
     const lastContent = messages.length > 0 ? messages[messages.length - 1].content : "";
 
     // Stage 1: LLM simulation
-    const result = await simGroup(history, lastContent, project);
+    const result = await simGroup(history, lastContent, project, state.adminUserName || undefined);
     hideThinking();
 
     if ("error" in result) {
@@ -261,11 +282,13 @@ function runAgentTasksParallel(
   const project = state.project!.name;
 
   tasks.forEach(({ name, taskDesc, persona }) => {
+    _activeAgentNames.add(name);
     (async () => {
       // Create live log panel in the chat
       const logHandle = chatView.addAgentLog(name, taskDesc);
 
       let taskResult: string;
+      let aborted = false;
       try {
         const workspace = `projects/${state.project!.name}`;
         const startResult = await simAgentExecute(name, taskDesc, workspace, persona, history, project);
@@ -276,21 +299,32 @@ function runAgentTasksParallel(
         } else {
           // Poll for live status
           taskResult = await pollAgentStatus(name, project, logHandle);
+          if (taskResult.startsWith("[Agent 已终止]")) {
+            aborted = true;
+          }
         }
       } catch (e) {
         taskResult = `[Agent 执行失败: ${e}]`;
         logHandle.setStatus("error", String(e));
       }
 
+      if (aborted) {
+        logHandle.setStatus("error", "用户终止");
+        _activeAgentNames.delete(name);
+        onAgentComplete();
+        return;
+      }
+
       // Generate report
       let report: AgentReport;
       try {
-        const reportResult = await simAgentReport(name, persona, taskDesc, taskResult, history, project);
+        const reportResult = await simAgentReport(name, persona, taskDesc, taskResult, history, project, state.adminUserName || undefined);
         report = "report" in reportResult ? reportResult.report : { name, message: `任务执行完成。\n\n${taskResult.slice(0, 500)}`, knowledge: null };
       } catch (e) {
         report = { name, message: `任务执行完成。\n\n${taskResult.slice(0, 500)}`, knowledge: null };
       }
 
+      _activeAgentNames.delete(name);
       onAgentReport(name, report);
     })();
   });
@@ -308,6 +342,11 @@ async function pollAgentStatus(
   while (elapsed < maxWait) {
     await new Promise(r => setTimeout(r, pollInterval));
     elapsed += pollInterval;
+
+    if (_abortedAgents.has(charName)) {
+      _abortedAgents.delete(charName);
+      return "[Agent 已终止] 用户强制停止";
+    }
 
     try {
       const status: AgentStatus | { status: string; messages: [] } = await simAgentStatus(charName, project);
@@ -333,6 +372,16 @@ async function pollAgentStatus(
 
   logHandle.setStatus("timeout");
   return "[Agent 超时] 任务执行超过时间限制。";
+}
+
+function onAgentComplete(): void {
+  if (state.agentPending > 0) state.agentPending -= 1;
+  if (state.agentPending <= 0) {
+    state.agentPending = 0;
+    hideThinking();
+    inputBar.enable();
+    inputBar.focus();
+  }
 }
 
 async function onAgentReport(name: string, report: AgentReport): Promise<void> {
@@ -441,7 +490,7 @@ async function triggerPrivateSim(): Promise<void> {
       ? privateMsgs.messages[privateMsgs.messages.length - 1].content
       : "";
 
-    const result = await simPrivate(characterName, persona, history, lastContent, project);
+    const result = await simPrivate(characterName, persona, history, lastContent, project, state.adminUserName || undefined);
     hideThinking();
 
     if ("error" in result) {
@@ -482,11 +531,13 @@ async function triggerPrivateSim(): Promise<void> {
     // Agent task
     if (response.agent_task && response.agent_task.task) {
       const taskDesc = response.agent_task.task;
+      _activeAgentNames.add(characterName);
       showThinking("Agent执行");
       state.agentPending = 1;
 
       const logHandle = chatView.addAgentLog(characterName, taskDesc);
       let taskResult: string;
+      let aborted = false;
       try {
         const workspace = `projects/${project}`;
         const startResult = await simAgentExecute(characterName, taskDesc, workspace, persona, history, project);
@@ -495,6 +546,9 @@ async function triggerPrivateSim(): Promise<void> {
           logHandle.setStatus("error", startResult.error);
         } else {
           taskResult = await pollAgentStatus(characterName, project, logHandle);
+          if (taskResult.startsWith("[Agent 已终止]")) {
+            aborted = true;
+          }
         }
       } catch (e) {
         taskResult = `[Agent 执行失败: ${e}]`;
@@ -502,32 +556,38 @@ async function triggerPrivateSim(): Promise<void> {
       }
 
       hideThinking();
+      _activeAgentNames.delete(characterName);
 
-      let report: AgentReport;
-      try {
-        const reportResult = await simAgentReport(characterName, persona, taskDesc, taskResult, history, project);
-        report = "report" in reportResult ? reportResult.report : { name: characterName, message: `任务执行完成。\n\n${taskResult.slice(0, 500)}`, knowledge: null };
-      } catch (e) {
-        report = { name: characterName, message: `任务执行完成。\n\n${taskResult.slice(0, 500)}`, knowledge: null };
-      }
-
-      if (report.message) {
-        const { users } = await listUsers(project);
-        const charUser2 = users.find(u => u.name === characterName);
-        if (charUser2) {
-          try { await sendMessage(convId, charUser2.id, report.message, project); } catch (e) { /* ok */ }
+      if (aborted) {
+        logHandle.setStatus("error", "用户终止");
+        state.agentPending = 0;
+      } else {
+        let report: AgentReport;
+        try {
+          const reportResult = await simAgentReport(characterName, persona, taskDesc, taskResult, history, project, state.adminUserName || undefined);
+          report = "report" in reportResult ? reportResult.report : { name: characterName, message: `任务执行完成。\n\n${taskResult.slice(0, 500)}`, knowledge: null };
+        } catch (e) {
+          report = { name: characterName, message: `任务执行完成。\n\n${taskResult.slice(0, 500)}`, knowledge: null };
         }
-        chatView.addMessage(characterName, report.message, false);
 
-        if (report.knowledge && typeof report.knowledge === "string" && report.knowledge.trim()) {
-          try {
-            const kr = await commitKnowledge(report.knowledge, characterName, project);
-            if ("knowledge_id" in kr) saveAndShow(`[已自动存入知识库: ${report.knowledge.slice(0, 60)}...]`);
-          } catch (e) { saveAndShow(`[知识存储失败: ${e}]`); }
+        if (report.message) {
+          const { users } = await listUsers(project);
+          const charUser2 = users.find(u => u.name === characterName);
+          if (charUser2) {
+            try { await sendMessage(convId, charUser2.id, report.message, project); } catch (e) { /* ok */ }
+          }
+          chatView.addMessage(characterName, report.message, false);
+
+          if (report.knowledge && typeof report.knowledge === "string" && report.knowledge.trim()) {
+            try {
+              const kr = await commitKnowledge(report.knowledge, characterName, project);
+              if ("knowledge_id" in kr) saveAndShow(`[已自动存入知识库: ${report.knowledge.slice(0, 60)}...]`);
+            } catch (e) { saveAndShow(`[知识存储失败: ${e}]`); }
+          }
         }
-      }
 
-      state.agentPending = 0;
+        state.agentPending = 0;
+      }
     }
 
     inputBar.enable();
@@ -645,7 +705,7 @@ function showContactsInline(contacts: Contact[]): void {
       const json = JSON.stringify(c);
       sendMessage(convId, uid, `[CONTACT] ${json}`, project).catch(() => {});
     }
-    chatView.addContactBubble(c);
+    chatView.addContactBubble(c, onContactClick || undefined);
   }
 }
 
@@ -817,6 +877,18 @@ let thinkingDots = 0;
 function showThinking(name: string): void {
   thinkingDots = 0;
   thinkingEl.style.display = "flex";
+  thinkingEl.innerHTML = '<span class="thinking-text"></span>';
+  if (name === "Agent执行" || name.includes("Agent")) {
+    const stopBtn = document.createElement("button");
+    stopBtn.className = "thinking-stop-btn";
+    stopBtn.textContent = "⏹ 停止";
+    stopBtn.title = "终止所有正在执行的 Agent 任务";
+    stopBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      abortAllAgents();
+    });
+    thinkingEl.appendChild(stopBtn);
+  }
   updateThinking(name);
   thinkingTimer = window.setInterval(() => updateThinking(name), 400);
 }
@@ -824,7 +896,12 @@ function showThinking(name: string): void {
 function updateThinking(name: string): void {
   thinkingDots = (thinkingDots + 1) % 4;
   const dots = ".".repeat(thinkingDots) + " ".repeat(3 - thinkingDots);
-  thinkingEl.innerHTML = `<span style="margin-right:4px;">${escapeHtml(name)}${dots}</span>`;
+  const textEl = thinkingEl.querySelector(".thinking-text");
+  if (textEl) {
+    textEl.textContent = `${name}${dots}`;
+  } else {
+    thinkingEl.innerHTML = `<span class="thinking-text">${escapeHtml(name)}${dots}</span>`;
+  }
 }
 
 function hideThinking(): void {
@@ -833,5 +910,19 @@ function hideThinking(): void {
     thinkingTimer = null;
   }
   thinkingEl.style.display = "none";
+  const stopBtn = thinkingEl.querySelector(".thinking-stop-btn");
+  if (stopBtn) stopBtn.remove();
 }
+
+function abortAllAgents(): void {
+  for (const key of _activeAgentNames) {
+    _abortedAgents.add(key);
+  }
+  hideThinking();
+  inputBar.enable();
+  inputBar.focus();
+  saveAndShow("[已强制终止所有 Agent 任务]");
+}
+
+const _activeAgentNames: Set<string> = new Set();
 

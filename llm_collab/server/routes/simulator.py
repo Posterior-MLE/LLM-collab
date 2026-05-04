@@ -11,6 +11,7 @@ router = APIRouter(tags=["simulator"])
 class GroupSimBody(BaseModel):
     history: list[dict]
     last_message: str
+    admin_name: str = "管理员"
 
 
 class PrivateSimBody(BaseModel):
@@ -18,6 +19,7 @@ class PrivateSimBody(BaseModel):
     persona: str
     history: list[dict]
     user_message: str
+    admin_name: str = "管理员"
 
 
 class AgentReportBody(BaseModel):
@@ -26,6 +28,7 @@ class AgentReportBody(BaseModel):
     task: str
     result: str
     context: Optional[list[dict]] = None
+    admin_name: str = "管理员"
 
 
 class AgentExecuteBody(BaseModel):
@@ -42,7 +45,7 @@ def group_simulate(body: GroupSimBody):
     from simulator.characters import get_characters_from_config
     try:
         characters = get_characters_from_config()
-        responses = simulate_responses(body.history, body.last_message, characters=characters)
+        responses = simulate_responses(body.history, body.last_message, characters=characters, admin_name=body.admin_name)
         return {"responses": responses}
     except Exception as e:
         return {"error": str(e)}
@@ -53,7 +56,8 @@ def private_simulate(body: PrivateSimBody):
     from simulator.simulation import simulate_single_response
     try:
         response = simulate_single_response(
-            body.character_name, body.persona, body.history, body.user_message
+            body.character_name, body.persona, body.history, body.user_message,
+            admin_name=body.admin_name,
         )
         return {"response": response}
     except Exception as e:
@@ -66,7 +70,7 @@ def agent_report(body: AgentReportBody):
     try:
         report = generate_agent_report(
             body.character_name, body.persona, body.task, body.result,
-            context=body.context,
+            context=body.context, admin_name=body.admin_name,
         )
         return {"report": report}
     except Exception as e:

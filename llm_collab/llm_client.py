@@ -137,7 +137,9 @@ def answer_query(question, user_name, knowledge_entries, team_members=None):
 
     members_block = ""
     if team_members:
-        members_block = "\n".join(f"- {m[1]} ({m[2]})" for m in team_members)
+        # Exclude the asker from the list of suggestible contacts
+        others = [m for m in team_members if m[1] != user_name]
+        members_block = "\n".join(f"- {m[1]} ({m[2]})" for m in others)
 
     system = """You are a research knowledge assistant. Answer the user's question based on the retrieved knowledge entries.
 Output ONLY valid JSON:
@@ -148,7 +150,7 @@ Output ONLY valid JSON:
     "suggested_contacts": [{"name": "exact name from team list", "reason": "why this person might know"}]
 }
 
-If you suggest contacts, base it on their roles provided in the team list. Only suggest people whose roles suggest they would actually know the missing information. If no one fits, return empty array."""
+CRITICAL: NEVER suggest the person who is asking the question as a contact. Only suggest OTHER people whose roles suggest they would actually know the missing information. If no one else fits, return empty array."""
 
     user_msg = f"""User: {user_name}
 Question: {question}
@@ -174,10 +176,14 @@ Team members (only suggest from this list, matching names exactly):
 
 def suggest_contacts_for_missing_knowledge(question, user_name, team_members):
     """When knowledge is missing, suggest who might know."""
-    members_desc = "\n".join(f"- {m[1]} ({m[2]})" for m in team_members)
+    # Exclude the asker from the list
+    others = [m for m in team_members if m[1] != user_name]
+    members_desc = "\n".join(f"- {m[1]} ({m[2]})" for m in others)
 
     system = """You are a research team coordinator. When someone asks a question and the knowledge base has no answer,
 suggest which team members might have the relevant information.
+
+CRITICAL: NEVER suggest the person who is asking the question. Only suggest OTHER people.
 
 Output ONLY valid JSON:
 {
@@ -193,7 +199,7 @@ Asker: {user_name}
 Question: {question}
 
 The knowledge base has NO relevant information on this topic.
-Suggest who might be able to help.
+Suggest who might be able to help. Do NOT suggest {user_name} (the asker).
 
 Output JSON only."""
 
@@ -286,3 +292,84 @@ def judge_knowledge_value(sender_name, content, context=None, project_name=None)
     except Exception as e:
         print(f"[Judge] FAIL | {sender_name}: {e}")
         return False
+
+
+def batch_judge_knowledge_value(messages, project_name=None, batch_size=15):
+    """Judge multiple messages in one LLM call. Much faster than per-message judging.
+
+    Args:
+        messages: list of (sender_name, content) tuples
+        project_name: optional project name
+        batch_size: max messages per LLM call
+
+    Returns list of (sender_name, content, is_knowledge) tuples.
+    """
+    project_hint = f"当前项目是「{project_name}」。" if project_name else ""
+
+    system = f"""你是项目的知识管理员。对每条消息判断是否包含**与项目相关的有用信息**，值得存入知识库以便日后检索。
+
+{project_hint}
+
+核心原则：这条消息对项目成员以后回顾时有参考价值吗？宽松判断，宁多勿少。
+
+值得存储（输出 YES）：
+- 实验数据、指标、测试结果、性能数据
+- 人员职责、分工、任务分配信息
+- 技术方案、配置、操作流程、代码片段
+- 对问题的分析、诊断思路、解决方案
+- 项目决策、结论、发现、洞察
+- 项目进展、关键节点、里程碑
+- 技术讨论、建议、有见地的观点
+- 对他人问题的解答或补充
+- 包含具体信息的工作汇报或进度更新
+
+不值得存储（输出 NO）：
+- 纯问候、闲聊、客套话、表情
+- 没有附带信息的纯提问
+- 命令语法（如 /ask、/sync 等指令）
+- 仅表示同意（如"好的""收到""OK"）
+- 与前面消息完全重复的冗余信息
+
+输出 ONLY 一个 JSON 数组，每条消息对应一个对象：
+[{{"index": 1, "verdict": "YES"}}, {{"index": 2, "verdict": "NO"}}, ...]
+按输入顺序输出所有消息的判断结果。"""
+
+    all_results = []
+    for batch_start in range(0, len(messages), batch_size):
+        batch = messages[batch_start:batch_start + batch_size]
+        msgs_text = "\n\n".join(
+            f"[{i+1}] {sender}: {content[:300]}"
+            for i, (sender, content) in enumerate(batch, start=batch_start)
+        )
+
+        user = f"待判断消息：\n\n{msgs_text}\n\nOutput JSON array only."
+
+        try:
+            result = chat(system, user, temperature=0.3)
+            result = result.strip()
+            if result.startswith("```"):
+                lines = result.split("\n")
+                result = "\n".join(lines[1:-1])
+            verdicts = json.loads(result)
+            if not isinstance(verdicts, list):
+                raise ValueError(f"Expected JSON array, got {type(verdicts).__name__}")
+
+            for i, (sender, content) in enumerate(batch):
+                idx = batch_start + i
+                verdict = False
+                for v in verdicts:
+                    if v.get("index") == idx + 1 or v.get("index") == i + 1:
+                        verdict = str(v.get("verdict", "NO")).upper().startswith("YES")
+                        break
+                label = "STORE" if verdict else "SKIP"
+                preview = content[:60].replace("\n", " ") + ("..." if len(content) > 60 else "")
+                print(f"[Judge] {label} | {sender}: {preview}")
+                all_results.append((sender, content, verdict))
+        except Exception as e:
+            print(f"[Judge] BATCH FAIL (indices {batch_start}-{batch_start+len(batch)-1}): {e}")
+            # Fall back: mark all as skip on batch failure
+            for sender, content in batch:
+                print(f"[Judge] SKIP (fallback) | {sender}: {content[:60]}")
+                all_results.append((sender, content, False))
+
+    return all_results

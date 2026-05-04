@@ -164,26 +164,35 @@ def _sync_vector(conv, user):
 
 
 def _sync_graph(conversation_id, user):
-    """Per-message sync: judge each unsynced message with conversation context,
-    store the original text if it contains knowledge."""
+    """Per-message sync: batch-judge unsynced messages, store those with knowledge."""
     msgs = db.get_unsynced_conversation_messages(conversation_id)
     if not msgs:
         return {"message": "No new messages to sync."}
 
-    # Build context: all messages in this conversation, for disambiguation
-    all_msgs = db.get_conversation_messages(conversation_id)
-    full_context = [{"name": m[3], "message": m[1]} for m in (all_msgs or [])]
-
     project_name = getattr(db, "_active_project", None)
+
+    # Phase 1: Batch judge all unsynced messages (one LLM call per ~15 messages)
+    judge_input = [(sender_name, content) for _, content, _, sender_name in msgs]
+    judged = llm.batch_judge_knowledge_value(judge_input, project_name=project_name)
+
+    # Build lookup: content → (msg_id, sender_id, sender_name)
+    msg_map = {}
+    for msg_id, content, sender_id, sender_name in msgs:
+        msg_map[content] = (msg_id, sender_id, sender_name)
 
     stored = 0
     skipped = 0
     errors = []
 
-    for msg_id, content, sender_id, sender_name in msgs:
+    # Phase 2: Store judged messages
+    for sender_name, content, is_knowledge in judged:
         try:
-            if llm.judge_knowledge_value(sender_name, content, context=full_context, project_name=project_name):
-                # Store the original message text directly
+            entry = msg_map.get(content)
+            if not entry:
+                continue
+            msg_id, sender_id, _ = entry
+
+            if is_knowledge:
                 embedding = llm.get_embedding(content)
                 kid = db.add_knowledge(
                     content=content,

@@ -144,8 +144,13 @@ export class AgentLogHandle {
         </div>`;
       }
     }
+    // Only auto-scroll if user is already near the bottom (within 60px).
+    // If user has scrolled up to read earlier content, don't yank them down.
+    const atBottom = this.logBody.scrollHeight - this.logBody.scrollTop - this.logBody.clientHeight < 60;
     this.logBody.innerHTML = html;
-    this.logBody.scrollTop = this.logBody.scrollHeight;
+    if (atBottom) {
+      this.logBody.scrollTop = this.logBody.scrollHeight;
+    }
   }
 
   setStatus(status: string, error?: string | null): void {

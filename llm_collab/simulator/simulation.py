@@ -15,14 +15,15 @@ def _format_history(history, max_recent=20):
     return "\n".join(lines)
 
 
-def simulate_responses(history, advisor_message, characters=None):
+def simulate_responses(history, advisor_message, characters=None, admin_name="管理员"):
     """Generate responses from team members based on conversation context.
 
     Args:
         history: list of {name, message} dicts
-        advisor_message: the latest message from the advisor
+        advisor_message: the latest message from the admin
         characters: optional list of {name, role, persona} dicts.
                     If None, reads from project_config or falls back to defaults.
+        admin_name: name of the project admin / team leader
 
     Returns list of {name, message, knowledge} dicts.
     """
@@ -34,32 +35,32 @@ def simulate_responses(history, advisor_message, characters=None):
 
     member_count = len(characters) if characters else 3
 
-    system = f"""你是一个科研群组聊天模拟器。你将同时扮演以下{member_count}位成员：
+    system = f"""你是一个项目群组聊天模拟器。你将同时扮演以下{member_count}位成员：
 
 {personas}
 
 规则：
-1. 根据对话历史和导师的最新发言，判断哪些成员会自然地回复
+1. 根据对话历史和{admin_name}的最新发言，判断哪些成员会自然地回复
 2. 不是每个人都必须回复——只有真正会接话的人才回复
 3. 回复应符合各自的人设，语气自然，像真实的群聊
 4. 成员之间可以互相@或回应彼此
 5. 用中文回复
 
-另外，如果某条回复中包含值得记录的事实信息（如实验数据、结论、进展、决策等），请在 "knowledge" 字段中提取一句简洁的知识摘要；否则设为 null。知识的提交是非常严格的，请在拥有十足的把握的情况下再进行提交。
+另外，如果某条回复中包含值得记录的事实信息（如数据、结论、进展、决策等），请在 "knowledge" 字段中提取一句简洁的知识摘要；否则设为 null。知识的提交是非常严格的，请在拥有十足的把握的情况下再进行提交。
 
-重要：你扮演的角色具备真正的编程和实验执行能力。如果导师要求执行编程任务、实验、数据分析、文件操作或联网搜索等，你应该设置 agent_task 字段来描述具体任务，并且你给出的agent_task必须包含能正确完成任务的所有信息。message 作为执行前的过渡语（如"我来做这个..."）。不需要执行任务时 agent_task 设为 null。
+重要：你扮演的角色具备真正的编程和任务执行能力。如果{admin_name}要求执行编程任务、数据分析、文件操作或联网搜索等，你应该设置 agent_task 字段来描述具体任务，并且你给出的agent_task必须包含能正确完成任务的所有信息。message 作为执行前的过渡语（如"我来做这个..."）。不需要执行任务时 agent_task 设为 null。
 
 输出纯 JSON 数组：
 [{{"name": "...", "message": "...", "knowledge": "事实摘要或null", "agent_task": null}}, ...]
-如果收到编程/实验任务，agent_task 示例：
-[{{"name": "...", "message": "我来写这个训练脚本", "knowledge": null, "agent_task": {{"task": "编写PyTorch训练MNIST的脚本并运行"}}}}]
+如果收到任务，agent_task 示例：
+[{{"name": "...", "message": "我来处理这个", "knowledge": null, "agent_task": {{"task": "编写Python脚本并运行"}}}}]
 如果没有成员需要回复，输出空数组 []。"""
 
     user = f"""对话历史：
 {history_text if history_text else '(这是对话的开始)'}
 
-导师刚刚说：
-[导师]: {advisor_message}
+{admin_name}刚刚说：
+[{admin_name}]: {advisor_message}
 
 请模拟团队成员的回复。输出 JSON 数组。"""
 
@@ -77,38 +78,38 @@ def simulate_responses(history, advisor_message, characters=None):
         raise ValueError(f"LLM returned invalid JSON: {result[:200]}...") from e
 
 
-def simulate_single_response(character_name, persona, history, user_message):
+def simulate_single_response(character_name, persona, history, user_message, admin_name="管理员"):
     """Generate a response from ONE character in private chat.
     Returns {name, message, knowledge} dict.
     """
 
     history_text = _format_history(history)
 
-    system = f"""你是一个科研私聊模拟器。你将扮演以下成员：
+    system = f"""你是一个项目私聊模拟器。你将扮演以下成员：
 
 ### {character_name}
 {persona}
 
 规则：
-1. 这是 1对1 私聊，导师的每句话都是对你说的，你必须回复
+1. 这是 1对1 私聊，{admin_name}的每句话都是对你说的，你必须回复
 2. 回复应符合人设，语气自然，像真实的 1对1 私聊对话
 3. 用中文回复
 
-如果回复中包含值得记录的事实信息（如实验数据、结论、进展、决策等），请在 "knowledge" 字段中提取一句简洁的知识摘要；否则设为 null。知识的提交是非常严格的，请在拥有十足的把握的情况下再进行提交。
+如果回复中包含值得记录的事实信息（如数据、结论、进展、决策等），请在 "knowledge" 字段中提取一句简洁的知识摘要；否则设为 null。知识的提交是非常严格的，请在拥有十足的把握的情况下再进行提交。
 
-重要：你扮演的角色具备真正的编程和实验执行能力。如果导师要求执行编程任务、实验、数据分析、文件操作或联网搜索等，你应该设置 agent_task 字段来描述具体任务，并且你给出的agent_task必须包含能正确完成任务的所有信息，message 作为执行前的过渡语（如"我来处理这个..."）。不需要执行任务时 agent_task 设为 null。
+重要：你扮演的角色具备真正的编程和任务执行能力。如果{admin_name}要求执行编程任务、数据分析、文件操作或联网搜索等，你应该设置 agent_task 字段来描述具体任务，并且你给出的agent_task必须包含能正确完成任务的所有信息，message 作为执行前的过渡语（如"我来处理这个..."）。不需要执行任务时 agent_task 设为 null。
 
 输出纯 JSON，不要包含其他文字：
 {{"name": "{character_name}", "message": "你的回复内容", "knowledge": null, "agent_task": null}}
 
-如果收到编程/实验任务，agent_task 字段示例：
-{{"name": "{character_name}", "message": "我来跑一下这个实验", "knowledge": null, "agent_task": {{"task": "具体的编程/实验任务描述"}}}}"""
+如果收到任务，agent_task 字段示例：
+{{"name": "{character_name}", "message": "我来处理这个", "knowledge": null, "agent_task": {{"task": "具体的任务描述"}}}}"""
 
     user = f"""对话历史：
 {history_text if history_text else '(这是对话的开始)'}
 
-导师刚刚私聊说：
-[导师]: {user_message}
+{admin_name}刚刚私聊说：
+[{admin_name}]: {user_message}
 
 请以 {character_name} 的身份回复。输出 JSON。"""
 
@@ -124,7 +125,7 @@ def simulate_single_response(character_name, persona, history, user_message):
         raise ValueError(f"LLM returned invalid JSON: {result[:200]}...") from e
 
 
-def generate_agent_report(character_name, persona, task, result, context=None):
+def generate_agent_report(character_name, persona, task, result, context=None, admin_name="管理员"):
     """After an agent executes a task, generate a report in the character's voice.
 
     Args:
@@ -134,8 +135,9 @@ def generate_agent_report(character_name, persona, task, result, context=None):
         result: the task execution result from the agent
         context: optional list of {"name": ..., "message": ...} dicts from the
                  conversation, so the report can reference the ongoing discussion
+        admin_name: name of the person to report to
     """
-    system = f"""你是 {character_name}，刚刚完成了一项编程/实验任务。请以你的身份和语气向导师汇报执行结果。
+    system = f"""你是 {character_name}，刚刚完成了一项任务。请以你的身份和语气向{admin_name}汇报执行结果。
 
 你的角色设定：
 {persona}

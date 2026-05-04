@@ -93,14 +93,14 @@ export async function getInbox(userName: string, project: string): Promise<{ pen
 }
 
 // ── Simulator ──
-export async function simGroup(history: { name: string; message: string }[], lastMessage: string, project: string): Promise<{ responses: SimResponse[] } | { error: string }> {
-  return req("POST", "/sim/group", { history, last_message: lastMessage }, project);
+export async function simGroup(history: { name: string; message: string }[], lastMessage: string, project: string, adminName?: string): Promise<{ responses: SimResponse[] } | { error: string }> {
+  return req("POST", "/sim/group", { history, last_message: lastMessage, admin_name: adminName || "管理员" }, project);
 }
-export async function simPrivate(charName: string, persona: string, history: { name: string; message: string }[], userMessage: string, project: string): Promise<{ response: SimResponse } | { error: string }> {
-  return req("POST", "/sim/private", { character_name: charName, persona, history, user_message: userMessage }, project);
+export async function simPrivate(charName: string, persona: string, history: { name: string; message: string }[], userMessage: string, project: string, adminName?: string): Promise<{ response: SimResponse } | { error: string }> {
+  return req("POST", "/sim/private", { character_name: charName, persona, history, user_message: userMessage, admin_name: adminName || "管理员" }, project);
 }
-export async function simAgentReport(charName: string, persona: string, task: string, result: string, context: { name: string; message: string }[] | null, project: string): Promise<{ report: AgentReport } | { error: string }> {
-  return req("POST", "/sim/agent-report", { character_name: charName, persona, task, result, context }, project);
+export async function simAgentReport(charName: string, persona: string, task: string, result: string, context: { name: string; message: string }[] | null, project: string, adminName?: string): Promise<{ report: AgentReport } | { error: string }> {
+  return req("POST", "/sim/agent-report", { character_name: charName, persona, task, result, context, admin_name: adminName || "管理员" }, project);
 }
 export async function simAgentExecute(charName: string, task: string, workspace: string, persona: string, context: { name: string; message: string }[] | null, project: string): Promise<{ status: string; character_name: string } | { error: string }> {
   return req("POST", "/sim/agent-execute", { character_name: charName, task, workspace, persona, context }, project);
