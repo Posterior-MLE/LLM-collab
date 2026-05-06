@@ -108,9 +108,9 @@ RAG 引擎支持两种检索策略——向量检索和图谱检索，通过 `pr
 
 ### 3.2 数据层 — `database.py`
 
-**职责**：所有 SQLite 数据访问的单一入口。约 700 行，涵盖 12 张表的 CRUD。
+**职责**：所有 SQLite 数据访问的单一入口。约 1100 行，涵盖 13 张表的 CRUD。
 
-#### 数据库模式（12 张表）
+#### 数据库模式（13 张表）
 
 ```
 users                    — 用户 (id, name, role)
@@ -123,6 +123,8 @@ knowledge_entries        — 知识条目 (id, content, source_type, submitter_i
 knowledge_entities       — 知识实体 (id, knowledge_id, entity_name, entity_type, submitter_id)
 entity_relations         — 实体共现关系 (id, entity_a, entity_b, co_occurrence_count)
 expertise_communities    — 专业知识社区 (id, label, entity_names JSON, key_contributors JSON)
+typed_entity_relations   — 类型化实体关系 (id, entity_a, entity_b, relation_type, weight, evidence, source_type)
+person_entity_map        — 人物实体映射 (id, entity_name UNIQUE, user_id, role, is_character)
 project_config           — 项目配置键值存储 (key, value)
 ```
 
@@ -142,7 +144,7 @@ set_project(name)
     └─ 设置全局 _active_project，切换数据库上下文
 
 init_db()
-    └─ 创建全部 12 张表（CREATE TABLE IF NOT EXISTS）
+    └─ 创建全部 11 张表（CREATE TABLE IF NOT EXISTS）
 ```
 
 **用户管理**
@@ -169,7 +171,7 @@ get_or_create_llm_chat(user_id) → conversation_id
 
 add_conversation_message(conversation_id, sender_id, content) → message_id
 get_conversation_messages(conv_id) → [(id, sender_id, content, created_at, sender_name), ...]
-get_conversations_for_user(user_id) → [(id, topic, created_at, chat_type), ...]
+get_conversations_for_user(user_id) → [(id, topic, created_at), ...]
 ```
 
 **知识管理**
@@ -178,7 +180,7 @@ get_conversations_for_user(user_id) → [(id, topic, created_at, chat_type), ...
 add_knowledge(content, submitter_id, source_type, source_message_id, embedding) → knowledge_id
     └─ embedding 以 float32 BLOB 存储
 
-get_all_knowledge_with_embeddings() → [(id, content, submitter, embedding), ...]
+get_all_knowledge_with_embeddings() → [(id, content, embedding, source_type, created_at, submitter_name), ...]
     └─ 解码 BLOB 为 np.float32 数组，供向量检索使用
 
 get_all_knowledge(limit) → [(id, content, source_type, created_at, submitter), ...]
@@ -199,6 +201,39 @@ add_community(label, entity_names, summary, key_contributors)
     └─ entity_names / key_contributors 以 JSON 数组存储
 get_all_communities() → [(label, entity_names, summary, key_contributors), ...]
 get_communities_for_entity(entity_name) → [community_label, ...]
+```
+
+**类型化实体关系**
+
+```
+add_typed_relation(entity_a, entity_b, relation_type, weight, evidence, source_type) → int
+    └─ 插入一条类型化关系边，记录 evidence[:300] 作为上下文
+
+get_typed_relations(entity_name, relation_type=None) → list[tuple]
+    ├─ 查询某实体的所有类型化关系，可按 relation_type 过滤
+    └─ 返回: [(entity_a, entity_b, relation_type, weight, evidence, source_type), ...]
+
+get_entity_owners(entity_name) → list[dict]
+    └─ 查找对某实体有 responsible_for 关系的人物
+```
+
+**人物实体映射**
+
+```
+get_person_entities() → list[str]
+    └─ 从 knowledge_entities 中提取所有 type='person' 的实体名
+
+upsert_person_entity_map(entity_name, user_id, role, is_character)
+    └─ ON CONFLICT(entity_name) upsert，建立人物实体→用户记录映射
+
+get_person_map_by_name(entity_name) → dict | None
+    └─ 返回 {entity_name, user_id, role, is_character}
+
+get_all_person_maps() → list[dict]
+    └─ 返回所有人物实体映射
+
+get_person_responsibilities(person_name) → list[dict]
+    └─ 查询某人 responsible_for/expert_in 的所有实体
 ```
 
 **配置管理**
@@ -224,7 +259,7 @@ mark_conversation_message_synced(msg_id)
 
 ### 3.3 LLM 客户端 — `llm_client.py`
 
-**职责**：封装所有 LLM 和 Embedding 调用，提供统一的内部接口。约 400 行。
+**职责**：封装所有 LLM 和 Embedding 调用，提供统一的内部接口。约 380 行。
 
 #### 内部机制
 
@@ -390,7 +425,7 @@ _sync_graph(conversation_id, user) → dict
 
 ### 3.6 图谱 RAG — `graph_rag.py`
 
-**职责**：轻量知识图谱，提供基于证据的联系人推荐。~530 行。主推荐引擎为 Local Search 风格 LLM 驱动（四阶段：实体提取→候选上下文构建→排序过滤→LLM 生成），硬编码三层评分为 fallback。所有图谱数据存储在 SQLite 中。
+**职责**：轻量知识图谱，提供基于证据的联系人推荐。~920 行。主推荐引擎为 Local Search 风格 LLM 驱动（四阶段：实体提取→候选上下文构建→排序过滤→LLM 生成），硬编码四层评分为 fallback。所有图谱数据存储在 SQLite 中。
 
 #### 实体提取
 
@@ -400,15 +435,23 @@ extract_entities(content) → [{name, type}, ...]
     │         (类型: model, dataset, method, metric, experiment, tool, concept, person)
     ├─ 依赖: llm.chat()
     └─ 被调用者: index_knowledge()
+
+extract_entities_and_relations(content) → {entities: [{name, type}], relations: [{from, to, type}]}
+    ├─ 功能: LLM 一次调用同时提取实体 + 类型化关系
+    │         实体类型新增 task；关系类型: responsible_for, expert_in, contributes_to,
+    │         uses, produces, member_of
+    ├─ 校验: relations 的 from/to 必须在 entities 列表中
+    └─ 容错: LLM 失败时 fallback 到 extract_entities() (entity-only)
 ```
 
 #### 图谱构建
 
 ```
 index_knowledge(knowledge_id, content, submitter_name) → [entity_name, ...]
-    ├─ 流程: extract_entities(content)
+    ├─ 流程: extract_entities_and_relations(content)
     │        → 每个实体 → db.add_knowledge_entity(knowledge_id, entity, type, submitter)
     │        → 所有实体对 → db.upsert_entity_relation(entity_a, entity_b)
+    │        → 类型化关系 → db.add_typed_relation(from, to, type, evidence)
     └─ 被调用者: rag_engine.store_knowledge(), rag_engine._sync_graph(),
                 build_full_graph()
 
@@ -440,6 +483,19 @@ build_expertise_communities(progress_callback=None) → int
     └─ 被调用者: server/routes/knowledge.py (/graph/build 端点)
 ```
 
+#### 人物—实体映射
+
+```
+build_person_graph() → int
+    ├─ 功能: 从角色配置 + 用户表构建人物实体映射，填入 person_entity_map 表
+    ├─ 流程:
+    │   1. 读 project_config 中 characters_config JSON
+    │   2. 对每个角色 → db.upsert_person_entity_map(name, user_id, role, is_character=1)
+    │   3. 剩余未映射用户 → is_character=0
+    │   4. 扫描 knowledge_entities 中 type='person' 的实体 → 匹配 users 表
+    └─ 被调用者: server/routes/knowledge.py (/graph/build 端点)
+```
+
 #### 联系人推荐（主引擎 — Local Search 风格 LLM 驱动）
 
 ```
@@ -456,7 +512,10 @@ recommend_contacts_llm(question, user_name, knowledge_entries=None) → [{name, 
     │     │   ├─ Text Units: db.get_knowledge_by_entity(ename)
     │     │   ├─ Neighbors: db.get_neighbor_entities(ename) → 1-hop 图扩展
     │     │   ├─ Relations: (entity, neighbor, co-occurrence weight)
-    │     │   └─ Communities: db.get_communities_for_entity(ename)
+    │     │   ├─ Communities: db.get_communities_for_entity(ename)
+    │     │   └─ Typed Relations: db.get_typed_relations(ename)
+    │     │       → 筛选 person 实体的 expert_in/responsible_for/contributes_to 边
+    │     │       → 聚合为 candidate_experts {person: {entities, relations}}
     │     └─ 去重 + 标记每个条目匹配的实体数量
     │
     │   Stage 3 — 排序与过滤 (Rank & Filter)
@@ -467,7 +526,8 @@ recommend_contacts_llm(question, user_name, knowledge_entries=None) → [{name, 
     │
     │   Stage 4 — 生成回答 (Generate Response)
     │     ├─ 构建结构化 prompt:
-    │     │   [Seed Entities] → [Team Members] → [Text Units] → [Relations] → [Communities]
+    │     │   [Seed Entities] → [Team Members] → [Text Units] → [Relations]
+    │     │   → [Communities] → [Typed Expertise Relations]
     │     ├─ LLM 综合推理 → 生成推荐 (理由 + 证据)
     │     └─ 解析 JSON → db.get_user_by_name() 补充 user_id/role
     │
@@ -483,10 +543,12 @@ recommend_contacts_llm(question, user_name, knowledge_entries=None) → [{name, 
 
 ```
 recommend_contacts(question, top_k=5, exclude_name=None) → [{name, user_id, role, score, reason, evidence}, ...]
-    ├─ 算法: 三层评分机制
+    ├─ 算法: 四层评分机制
     │   Tier 1: 精确实体命中 → +3 分 + 证据文本
     │   Tier 2: 图中邻居扩展 → +1 分
     │   Tier 3: 社区关键贡献者 → +2 分
+    │   Tier 4: 类型化关系匹配
+    │     expert_in → +4 分, responsible_for → +3 分, contributes_to → +2 分
     ├─ 关键: exclude_name 参数确保不推荐提问者本人
     └─ 被调用者: recommend_contacts_llm() (作为 fallback)
 
@@ -720,6 +782,9 @@ GET  /api/config                 → {rag_mode, auto_sync_count}
 GET  /api/graph                  → {entities, relations, communities, community_list}
 POST /api/graph/build            → graph_rag.build_full_graph()
                                    → graph_rag.build_expertise_communities()
+                                   → graph_rag.build_person_graph()
+GET  /api/graph/person/{name}    → 人物图谱邻域 (user_info, responsibilities,
+                                   typed_relations, neighbors, communities, knowledge)
 ```
 
 ---
@@ -854,20 +919,41 @@ triggerPrivateSim()
 
 #### 组件细节
 
-**ChatView** — 消息显示
+**ChatView** — 消息显示 + Markdown/LaTeX 渲染
 
 ```
-loadMessages(messages, currentUserId, onContactClick)
+loadMessages(messages, currentUserId, onContactClick, isContactVisited)
     ├─ 渲染每条消息: 区分 [SYS]/[LLM]/[KB]/[CONTACT] 前缀
     ├─ 保留活跃的 AgentLogHandle (避免被 DOM 清除覆盖)
+    ├─ 已访问的联系人气泡降低不透明度 (contact-bubble--visited)
     └─ 检查 atBottom (60px 阈值) → 仅用户已在底部时自动滚动
+
+addMessage(senderName, content, isSelf, type) → void
+    ├─ 气泡内使用 renderMarkdown(content) 渲染为 HTML
+    └─ 支持 Markdown (标题/列表/表格/代码块/引用) + LaTeX 公式 (KaTeX)
+
+addSystemMessage(text) → void
+    └─ 同样经过 renderMarkdown() 渲染（通常为纯文本，保持居中）
 
 addAgentLog(characterName, task) → AgentLogHandle
     ├─ 可折叠面板: 状态标识 + 角色名 + 任务预览 + 展开/折叠
     └─ 实时日志: 文本/推理/工具调用(输入/输出/错误)/步骤/子任务
 
-addContactBubble(contact, onClick)
+addContactBubble(contact, onClick, visited?)
     └─ 可点击联系人卡片: 姓名 + 角色 + 推荐理由 + 证据
+```
+
+**Markdown 渲染引擎** — `markdown.ts`
+
+```
+renderMarkdown(text) → HTML string
+    ├─ Phase 1: 提取 LaTeX 公式 → KaTeX 渲染 → 占位符替换
+    │   ├─ 块公式: $$...$$ 和 \[...\]
+    │   └─ 行内公式: $...$ 和 \(...\)
+    ├─ Phase 2: marked 解析 Markdown → HTML (gfm + breaks)
+    └─ Phase 3: 还原 KaTeX 渲染结果到占位符位置
+
+依赖: marked (Markdown 引擎) + katex (LaTeX 渲染)
 ```
 
 **ConversationPanel** — 会话面板
@@ -1083,6 +1169,7 @@ projects/
 | 知识 | GET | `/api/config` | RAG 配置 |
 | 知识 | GET | `/api/graph` | 图谱统计 |
 | 知识 | POST | `/api/graph/build` | 重建图谱 |
+| 知识 | GET | `/api/graph/person/{name}` | 人物图谱邻域 |
 
 ### 6.3 关键端点详解
 
@@ -1160,17 +1247,17 @@ projects/
 ├── start_web.bat                   ← Windows 批处理启动器
 └── llm_collab/
     ├── config.json                 ← LLM/Embedding/Agent 配置
-    ├── database.py                 ← 数据库层 (700+ 行)
-    ├── llm_client.py               ← LLM API 封装 (400+ 行)
-    ├── router.py                   ← 消息路由 (60 行)
-    ├── rag_engine.py               ← 向量 RAG (200+ 行)
-    ├── graph_rag.py                ← 图谱 RAG (530+ 行, Local Search 四阶段流水线)
+    ├── database.py                 ← 数据库层 (~1100 行)
+    ├── llm_client.py               ← LLM API 封装 (~380 行)
+    ├── router.py                   ← 消息路由 (~80 行)
+    ├── rag_engine.py               ← 向量 RAG (~230 行)
+    ├── graph_rag.py                ← 图谱 RAG (~920 行, Local Search 四阶段流水线)
     ├── __init__.py
     ├── simulator/
     │   ├── __init__.py             ← 路径初始化
     │   ├── characters.py           ← 角色定义与配置读取
     │   ├── simulation.py           ← LLM 角色扮演 (群聊/私聊/汇报)
-    │   └── agent_executor.py       ← Agent 执行引擎 (500+ 行)
+    │   └── agent_executor.py       ← Agent 执行引擎 (~570 行)
     ├── server/
     │   ├── main.py                 ← FastAPI 应用入口
     │   └── routes/
@@ -1190,18 +1277,19 @@ projects/
     │       ├── types.ts            ← TypeScript 接口
     │       ├── state.ts            ← 响应式状态
     │       ├── api.ts              ← API 调用封装
+    │       ├── markdown.ts         ← Markdown + LaTeX 渲染器
     │       ├── screens/
     │       │   ├── ProjectSelect.ts← 项目选择页面
     │       │   ├── SetupWizard.ts  ← 项目设置向导
-    │       │   └── ChatScreen.ts   ← 主聊天页面 (930+ 行)
+    │       │   └── ChatScreen.ts   ← 主聊天页面 (~990 行)
     │       ├── components/
-    │       │   ├── ChatView.ts     ← 消息显示与 Agent 日志
+    │       │   ├── ChatView.ts     ← 消息显示、Agent 日志、Markdown 渲染
     │       │   ├── ConversationPanel.ts ← 会话面板
     │       │   ├── InputBar.ts     ← 输入栏
     │       │   ├── RecipientDialog.ts ← 收件人选择弹窗
     │       │   └── ThemeToggle.ts  ← 主题切换
     │       └── styles/
-    │           └── main.css        ← 全局样式 (800+ 行)
+    │           └── main.css        ← 全局样式 (~900 行, 含 Markdown/KaTeX 样式)
     └── projects/
         ├── projects.json           ← 项目注册表
         └── *.db                    ← 项目数据库
@@ -1220,6 +1308,8 @@ projects/
 **Node.js** (Vite 前端):
 - `vite` 5.4 — 开发服务器与构建
 - `typescript` 5.5 — 类型检查
+- `marked` — Markdown → HTML 编译
+- `katex` — LaTeX 数学公式渲染
 
 **外部服务**:
 - DeepSeek API — 对话模型 (deepseek-v4-flash)

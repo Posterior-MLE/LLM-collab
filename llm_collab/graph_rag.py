@@ -55,17 +55,92 @@ Only extract meaningful scientific/technical entities. Ignore generic words."""
         return []
 
 
+def extract_entities_and_relations(content):
+    """Use LLM to extract BOTH entities AND typed relationships from text.
+
+    Returns dict: {"entities": [...], "relations": [...]}
+    Relation types: responsible_for, expert_in, contributes_to, uses, produces, member_of
+    Falls back to entity-only extraction on failure.
+    """
+    system = """You are a scientific knowledge graph extractor. Extract named entities AND their typed relationships from the text.
+
+Entity types: model, dataset, method, metric, experiment, tool, concept, person, task
+
+Relationship types (use THESE EXACT labels):
+- responsible_for: a person is responsible for or leads work on an entity
+- expert_in: a person has specialized expertise in an entity
+- contributes_to: a person contributed to an entity
+- uses: an entity (method/tool/model) uses another entity (dataset/method)
+- produces: an entity (experiment/method) produces another entity (result/metric)
+- member_of: a person is a member of a team/group
+
+Rules:
+1. Merge synonyms (e.g. "ResNet-50" and "ResNet50" → "ResNet50").
+2. Only extract meaningful scientific/technical entities. Ignore generic words.
+3. All "from" and "to" in relations MUST reference entity names present in the entities list.
+4. For person→entity relations, the person MUST be the "from" and the entity the "to".
+5. For entity→entity relations (uses, produces), order should be logical (user → used, producer → product).
+
+Output ONLY valid JSON:
+{"entities": [{"name": "...", "type": "..."}], "relations": [{"from": "...", "to": "...", "type": "..."}]}"""
+
+    user = f"Text:\n{content}\n\nOutput JSON only."
+
+    try:
+        result = llm.chat(system, user, temperature=0.1)
+        result = result.strip()
+        if result.startswith("```"):
+            lines = result.split("\n")
+            result = "\n".join(lines[1:-1])
+        data = json.loads(result)
+        entities_raw = data.get("entities", [])
+        relations_raw = data.get("relations", [])
+
+        # Deduplicate entities
+        seen = set()
+        entities = []
+        for e in entities_raw:
+            name = e.get("name", "").strip()
+            if name and name.lower() not in seen and len(name) <= 80:
+                seen.add(name.lower())
+                entities.append({"name": name, "type": e.get("type", "concept")})
+
+        # Validate relations reference valid entities
+        valid_names = {e["name"] for e in entities}
+        allowed_rtypes = {"responsible_for", "expert_in", "contributes_to", "uses", "produces", "member_of"}
+        relations = []
+        for r in relations_raw:
+            rfrom = r.get("from", "").strip()
+            rto = r.get("to", "").strip()
+            rtype = r.get("type", "").strip()
+            if rfrom and rto and rtype in allowed_rtypes:
+                if rfrom in valid_names and rto in valid_names:
+                    relations.append({"from": rfrom, "to": rto, "type": rtype})
+
+        return {"entities": entities, "relations": relations}
+    except Exception:
+        # Fall back to entity-only extraction
+        entities = extract_entities(content)
+        return {"entities": entities, "relations": []}
+
+
 # ── Indexing ──
 
 def index_knowledge(knowledge_id, content, submitter_name):
-    """Extract entities from a knowledge entry and update the graph.
-    Called after knowledge is stored (in graph mode).
+    """Extract entities AND relations from a knowledge entry and update the graph.
+
+    Now also extracts typed relationships via extract_entities_and_relations()
+    and writes them to typed_entity_relations.
     """
     user = db.get_user_by_name(submitter_name)
     if not user:
         return []
 
-    entities = extract_entities(content)
+    # Extract BOTH entities and typed relations (with entity-only fallback)
+    result = extract_entities_and_relations(content)
+    entities = result["entities"]
+    relations = result.get("relations", [])
+
     if not entities:
         return []
 
@@ -80,6 +155,17 @@ def index_knowledge(knowledge_id, content, submitter_name):
     for i in range(len(entity_names)):
         for j in range(i + 1, len(entity_names)):
             db.upsert_entity_relation(entity_names[i], entity_names[j])
+
+    # Write typed relations
+    for r in relations:
+        db.add_typed_relation(
+            entity_a=r["from"],
+            entity_b=r["to"],
+            relation_type=r["type"],
+            weight=1.0,
+            evidence=content[:300],
+            source_type="knowledge_extraction",
+        )
 
     return entity_names
 
@@ -264,6 +350,80 @@ Output ONLY valid JSON: {"label": "domain name", "summary": "one sentence summar
         return None, None
 
 
+# ── Person-Entity Mapping ──
+
+def build_person_graph():
+    """Build person-entity mappings from character_config + users table.
+
+    1. Reads character configuration from project_config
+    2. Maps each character to user records via upsert_person_entity_map()
+    3. Reads existing person entities from knowledge_entities and matches to users
+
+    Returns count of mapped persons.
+    """
+    import json as _json
+
+    # Step 1: Read character config
+    char_json = db.get_project_config("characters_config")
+    characters = []
+    if char_json:
+        try:
+            characters = _json.loads(char_json)
+        except (_json.JSONDecodeError, TypeError):
+            pass
+
+    # Step 2: Read all users
+    users = db.get_users()
+    user_map = {u[1]: {"id": u[0], "role": u[2]} for u in users}
+
+    count = 0
+
+    # Step 3: Process characters from config
+    for char in characters:
+        name = char.get("name", "").strip()
+        role = char.get("role", "")
+        if not name:
+            continue
+
+        user_info = user_map.get(name, {})
+        db.upsert_person_entity_map(
+            entity_name=name,
+            user_id=user_info.get("id"),
+            role=role,
+            is_character=1,
+        )
+        count += 1
+
+    # Step 4: Process remaining users not in character config
+    for uname, uinfo in user_map.items():
+        if db.get_person_map_by_name(uname):
+            continue
+        db.upsert_person_entity_map(
+            entity_name=uname,
+            user_id=uinfo["id"],
+            role=uinfo["role"],
+            is_character=0,
+        )
+        count += 1
+
+    # Step 5: Match existing person entities in knowledge_entities to users
+    person_entities = db.get_person_entities()
+    for ename in person_entities:
+        if db.get_person_map_by_name(ename):
+            continue
+        user = db.get_user_by_name(ename)
+        if user:
+            db.upsert_person_entity_map(
+                entity_name=ename,
+                user_id=user[0],
+                role=user[2],
+                is_character=1,
+            )
+            count += 1
+
+    return count
+
+
 # ── Contact recommendation (LLM-based, Local Search style) ──
 
 def recommend_contacts_llm(question, user_name, knowledge_entries=None):
@@ -374,6 +534,40 @@ def recommend_contacts_llm(question, user_name, knowledge_entries=None):
                 }
             candidate_communities[label]["matched_entities"].add(ename)
 
+    # 2d. Typed Relation Traversal — find people with direct expert/responsibility links
+    candidate_experts = {}  # person_name → {entities: set, relations: [{type, entity, evidence}]}
+
+    for ename in seed_entities:
+        typed_rels = db.get_typed_relations(ename)
+        for ea, eb, rtype, weight, evidence, stype in typed_rels:
+            other = eb if ea == ename else ea
+            # Check if the other side is a person entity
+            all_entities = db.get_all_entities()
+            is_person = any(e[0] == other and e[1] == "person" for e in all_entities)
+            if not is_person:
+                continue
+
+            if other not in candidate_experts:
+                candidate_experts[other] = {"entities": set(), "relations": []}
+            candidate_experts[other]["entities"].add(ename)
+            candidate_experts[other]["relations"].append({
+                "type": rtype,
+                "entity": ename,
+                "evidence": evidence[:120],
+                "weight": weight,
+            })
+
+    # Build expert context block
+    expert_lines = []
+    for person_name, info in sorted(candidate_experts.items(),
+                                     key=lambda x: -len(x[1]["entities"])):
+        entity_list = ", ".join(sorted(info["entities"])[:8])
+        rel_types = sorted(set(r["type"] for r in info["relations"]))
+        expert_lines.append(
+            f"- {person_name} → {', '.join(rel_types)} → {entity_list}"
+        )
+    experts_block = "\n".join(expert_lines) if expert_lines else "(none)"
+
     # ═══════════════════════════════════════════════════════════════
     # Stage 3: Rank & Filter — score, sort, truncate to token budget
     # ═══════════════════════════════════════════════════════════════
@@ -451,6 +645,7 @@ You receive data organized around entities extracted from the question:
 - **Text Units**: Knowledge entries that contain matched entities or their graph neighbors, ranked by entity overlap score
 - **Relations**: Entity co-occurrence edges with weights indicating association strength
 - **Communities**: Expertise clusters that contain matched entities, with key contributors identified
+- **Typed Relations**: Direct person→entity links (expert_in, responsible_for, contributes_to) extracted from knowledge
 
 ## Rules
 1. NEVER recommend the person asking the question ("asker")
@@ -487,6 +682,9 @@ You receive data organized around entities extracted from the question:
 ## Expertise Communities (matched communities)
 {communities_block}
 
+## Typed Expertise Relations (people with direct expert/responsibility links to seed entities)
+{experts_block}
+
 Based on the above entity-centric context, recommend the most relevant people to answer: "{question}"
 
 Output JSON only:"""
@@ -504,26 +702,6 @@ Output JSON only:"""
     except Exception:
         # Fall back to hardcoded scoring on any LLM failure
         return recommend_contacts(question, exclude_name=user_name)
-
-    # ── Enrich with user_id and role from DB ──
-    enriched = []
-    for c in contacts:
-        name = c.get("name", "")
-        if not name or name == user_name:
-            continue
-        user = db.get_user_by_name(name)
-        if not user:
-            continue
-        enriched.append({
-            "name": name,
-            "user_id": user[0],
-            "role": user[2],
-            "score": 0,  # LLM ordering is the score
-            "reason": c.get("reason", ""),
-            "evidence": c.get("evidence", ""),
-        })
-
-    return enriched
 
     # ── Enrich with user_id and role from DB ──
     enriched = []
@@ -599,6 +777,21 @@ def recommend_contacts(question, top_k=5, exclude_name=None):
                     scores[name] = scores.get(name, 0) + 2
                     if name not in evidences:
                         evidences[name] = contrib.get("evidence", "")
+
+    # Step 4.5: Typed relation match (NEW)
+    for ename in query_entity_names:
+        typed_rels = db.get_typed_relations(ename)
+        for ea, eb, rtype, weight, evidence, stype in typed_rels:
+            other = eb if ea == ename else ea
+            person_map = db.get_person_map_by_name(other)
+            if person_map and person_map["user_id"]:
+                user = db.get_user_by_id(person_map["user_id"])
+                if user:
+                    sname = user[1]
+                    bonus = 4 if rtype == "expert_in" else (3 if rtype == "responsible_for" else 2)
+                    scores[sname] = scores.get(sname, 0) + bonus
+                    if sname not in evidences and evidence:
+                        evidences[sname] = evidence[:150]
 
     # Step 5: Sort and format
     sorted_names = sorted(scores.items(), key=lambda x: x[1], reverse=True)

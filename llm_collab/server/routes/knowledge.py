@@ -78,14 +78,74 @@ def build_graph():
     try:
         indexed = graph_rag.build_full_graph()
         comm_count = graph_rag.build_expertise_communities()
+        person_count = graph_rag.build_person_graph()
         ec = db.get_entity_count()
         rc = db.get_relation_count()
         return {
             "status": "ok",
             "indexed": indexed,
             "communities": comm_count,
+            "person_entities": person_count,
             "entities": ec,
             "relations": rc,
+        }
+    except Exception as e:
+        return {"error": str(e)}
+
+
+@router.get("/graph/person/{name}")
+def get_person_graph(name: str):
+    """Return a person's complete graph neighborhood."""
+    try:
+        person_map = db.get_person_map_by_name(name)
+        user = db.get_user_by_name(name)
+
+        responsibilities = db.get_person_responsibilities(name)
+        typed_relations = db.get_typed_relations(name)
+        neighbors = db.get_neighbor_entities(name)
+        communities = db.get_communities_for_entity(name)
+
+        # Recent knowledge entries for this person entity
+        knowledge_entries = []
+        try:
+            conn = db.get_conn()
+            c = conn.cursor()
+            c.execute(
+                """SELECT ke.id, ke.content, ke.source_type, ke.created_at
+                   FROM knowledge_entries ke
+                   JOIN knowledge_entities kent ON ke.id = kent.knowledge_id
+                   WHERE kent.entity_name = ? AND kent.entity_type = 'person'
+                   ORDER BY ke.created_at DESC LIMIT 20""",
+                (name,),
+            )
+            knowledge_rows = c.fetchall()
+            conn.close()
+            knowledge_entries = [
+                {"id": r[0], "content": r[1][:200], "source_type": r[2], "created_at": r[3]}
+                for r in knowledge_rows
+            ]
+        except Exception:
+            pass
+
+        return {
+            "person": name,
+            "user_info": {
+                "user_id": user[0] if user else (person_map["user_id"] if person_map else None),
+                "role": user[2] if user else (person_map["role"] if person_map else ""),
+                "is_character": person_map["is_character"] if person_map else False,
+            } if (user or person_map) else None,
+            "responsibilities": responsibilities,
+            "typed_relations": [
+                {"from": ea, "to": eb, "type": rt, "weight": w, "evidence": ev[:150], "source": st}
+                for ea, eb, rt, w, ev, st in typed_relations
+            ],
+            "neighbors": [{"name": n, "co_occurrence": w} for n, w in neighbors[:20]],
+            "communities": [
+                {"label": c["label"], "summary": c["summary"],
+                 "entity_count": len(c.get("entity_names", []))}
+                for c in communities
+            ],
+            "recent_knowledge": knowledge_entries,
         }
     except Exception as e:
         return {"error": str(e)}

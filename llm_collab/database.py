@@ -220,6 +220,27 @@ def init_db():
             key_contributors TEXT,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         );
+
+        CREATE TABLE IF NOT EXISTS typed_entity_relations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            entity_a TEXT NOT NULL,
+            entity_b TEXT NOT NULL,
+            relation_type TEXT NOT NULL,
+            weight REAL DEFAULT 1.0,
+            evidence TEXT DEFAULT '',
+            source_type TEXT NOT NULL DEFAULT 'knowledge_extraction',
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+
+        CREATE TABLE IF NOT EXISTS person_entity_map (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            entity_name TEXT NOT NULL UNIQUE,
+            user_id INTEGER,
+            role TEXT DEFAULT '',
+            is_character INTEGER DEFAULT 0,
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (user_id) REFERENCES users(id)
+        );
     """)
     # Migration: add chat_type to existing tables if missing
     try:
@@ -229,6 +250,37 @@ def init_db():
     # Migration: add synced flag to conversation_messages
     try:
         c.execute("ALTER TABLE conversation_messages ADD COLUMN synced INTEGER DEFAULT 0")
+    except:
+        pass
+    # Migration: typed_entity_relations table
+    try:
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS typed_entity_relations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                entity_a TEXT NOT NULL,
+                entity_b TEXT NOT NULL,
+                relation_type TEXT NOT NULL,
+                weight REAL DEFAULT 1.0,
+                evidence TEXT DEFAULT '',
+                source_type TEXT NOT NULL DEFAULT 'knowledge_extraction',
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+        """)
+    except:
+        pass
+    # Migration: person_entity_map table
+    try:
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS person_entity_map (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                entity_name TEXT NOT NULL UNIQUE,
+                user_id INTEGER,
+                role TEXT DEFAULT '',
+                is_character INTEGER DEFAULT 0,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users(id)
+            )
+        """)
     except:
         pass
     conn.commit()
@@ -802,6 +854,90 @@ def get_relation_count():
     return row[0] if row else 0
 
 
+# ── Graph RAG: Typed Entity Relations ──
+
+def add_typed_relation(entity_a, entity_b, relation_type, weight=1.0, evidence="", source_type="knowledge_extraction"):
+    """Insert a typed relationship between two entities."""
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute(
+        """INSERT INTO typed_entity_relations (entity_a, entity_b, relation_type, weight, evidence, source_type)
+           VALUES (?, ?, ?, ?, ?, ?)""",
+        (entity_a, entity_b, relation_type, weight, evidence, source_type),
+    )
+    conn.commit()
+    rid = c.lastrowid
+    conn.close()
+    return rid
+
+
+def get_typed_relations(entity_name, relation_type=None):
+    """Get all typed relations involving entity_name, optionally filtered by relation_type."""
+    conn = get_conn()
+    c = conn.cursor()
+    if relation_type:
+        c.execute(
+            """SELECT entity_a, entity_b, relation_type, weight, evidence, source_type
+               FROM typed_entity_relations
+               WHERE (entity_a = ? OR entity_b = ?) AND relation_type = ?
+               ORDER BY weight DESC""",
+            (entity_name, entity_name, relation_type),
+        )
+    else:
+        c.execute(
+            """SELECT entity_a, entity_b, relation_type, weight, evidence, source_type
+               FROM typed_entity_relations
+               WHERE entity_a = ? OR entity_b = ?
+               ORDER BY relation_type, weight DESC""",
+            (entity_name, entity_name),
+        )
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def get_entity_owners(entity_name):
+    """Return people who are responsible_for this entity."""
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute(
+        """SELECT entity_a, entity_b, weight, evidence, source_type
+           FROM typed_entity_relations
+           WHERE relation_type = 'responsible_for'
+           AND (entity_a = ? OR entity_b = ?)
+           ORDER BY weight DESC""",
+        (entity_name, entity_name),
+    )
+    rows = c.fetchall()
+    conn.close()
+    results = []
+    for ea, eb, weight, evidence, stype in rows:
+        person = eb if ea == entity_name else ea
+        results.append({"person": person, "entity": entity_name, "weight": weight, "evidence": evidence, "source_type": stype})
+    return results
+
+
+def get_person_responsibilities(person_name):
+    """Return all entities this person is responsible_for or expert_in."""
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute(
+        """SELECT entity_a, entity_b, relation_type, weight, evidence
+           FROM typed_entity_relations
+           WHERE (entity_a = ? OR entity_b = ?)
+           AND relation_type IN ('responsible_for', 'expert_in')
+           ORDER BY weight DESC""",
+        (person_name, person_name),
+    )
+    rows = c.fetchall()
+    conn.close()
+    results = []
+    for ea, eb, rtype, weight, evidence in rows:
+        entity = eb if ea == person_name else ea
+        results.append({"entity": entity, "relation_type": rtype, "weight": weight, "evidence": evidence})
+    return results
+
+
 # ── Graph RAG: Expertise Communities ──
 
 def clear_communities():
@@ -864,6 +1000,62 @@ def get_community_count():
     row = c.fetchone()
     conn.close()
     return row[0] if row else 0
+
+
+# ── Graph RAG: Person Entity Map ──
+
+def get_person_entities():
+    """Return all person-type entities from knowledge_entities."""
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute(
+        "SELECT DISTINCT entity_name FROM knowledge_entities WHERE entity_type = 'person' ORDER BY entity_name"
+    )
+    rows = c.fetchall()
+    conn.close()
+    return [r[0] for r in rows]
+
+
+def upsert_person_entity_map(entity_name, user_id=None, role="", is_character=0):
+    """Insert or update a person → user mapping."""
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute(
+        """INSERT INTO person_entity_map (entity_name, user_id, role, is_character)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(entity_name) DO UPDATE SET
+           user_id = excluded.user_id,
+           role = excluded.role,
+           is_character = excluded.is_character""",
+        (entity_name, user_id, role, is_character),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_person_map_by_name(entity_name):
+    """Get person_entity_map entry for a given entity name."""
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute(
+        "SELECT entity_name, user_id, role, is_character FROM person_entity_map WHERE entity_name = ?",
+        (entity_name,),
+    )
+    row = c.fetchone()
+    conn.close()
+    if row:
+        return {"entity_name": row[0], "user_id": row[1], "role": row[2], "is_character": bool(row[3])}
+    return None
+
+
+def get_all_person_maps():
+    """Return all person_entity_map entries."""
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute("SELECT entity_name, user_id, role, is_character FROM person_entity_map ORDER BY entity_name")
+    rows = c.fetchall()
+    conn.close()
+    return [{"entity_name": r[0], "user_id": r[1], "role": r[2], "is_character": bool(r[3])} for r in rows]
 
 
 def get_project_config_int(key, default=0):
