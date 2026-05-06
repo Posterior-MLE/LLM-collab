@@ -1,5 +1,6 @@
 import type { Message, Contact, AgentMessage } from "../types";
 import { escapeHtml } from "../screens/ProjectSelect";
+import { renderMarkdown } from "../markdown";
 
 export class AgentLogHandle {
   private el: HTMLElement;
@@ -215,6 +216,7 @@ export class ChatView {
     messages: Message[],
     currentUserId: number,
     onContactClick?: (contact: Contact) => void,
+    isContactVisited?: (name: string) => boolean,
   ): void {
     // Preserve active agent log handles across clear
     const activeLogs = [...this._agentLogs.values()].filter(h => h.isActive);
@@ -230,7 +232,8 @@ export class ChatView {
       } else if (content.startsWith("[CONTACT] ")) {
         try {
           const contact = JSON.parse(content.slice(10));
-          this.addContactBubble(contact, onContactClick || this.onContactClick || undefined);
+          const visited = isContactVisited ? isContactVisited(contact.name) : false;
+          this.addContactBubble(contact, onContactClick || this.onContactClick || undefined, visited);
         } catch (e) {
           this.addSystemMessage(content);
         }
@@ -269,7 +272,7 @@ export class ChatView {
 
     const bubble = document.createElement("div");
     bubble.className = "msg-bubble";
-    bubble.textContent = content;
+    bubble.innerHTML = renderMarkdown(content);
 
     const timeEl = document.createElement("div");
     timeEl.className = "msg-time";
@@ -286,7 +289,7 @@ export class ChatView {
   addSystemMessage(text: string): void {
     const el = document.createElement("div");
     el.className = "msg-system";
-    el.textContent = text;
+    el.innerHTML = renderMarkdown(text);
     this.el.appendChild(el);
     this.scrollToBottom();
   }
@@ -294,9 +297,10 @@ export class ChatView {
   addContactBubble(
     contact: Contact,
     onClick?: (contact: Contact) => void,
+    visited?: boolean,
   ): void {
     const el = document.createElement("div");
-    el.className = "contact-bubble";
+    el.className = visited ? "contact-bubble contact-bubble--visited" : "contact-bubble";
 
     const headerText = contact.role
       ? `联系人: ${contact.name} (${contact.role})`
@@ -312,7 +316,9 @@ export class ChatView {
         : contact.evidence;
       html += `<div class="contact-evidence">证据: ${escapeHtml(evText)}</div>`;
     }
-    html += `<div class="contact-hint">点击发起私聊 →</div>`;
+    html += visited
+      ? `<div class="contact-hint">已联系 →</div>`
+      : `<div class="contact-hint">点击发起私聊 →</div>`;
 
     el.innerHTML = html;
     el.addEventListener("click", () => {

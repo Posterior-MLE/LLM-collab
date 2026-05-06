@@ -1,6 +1,14 @@
 """GraphRAG: lightweight knowledge graph for evidence-based contact recommendation.
 
-Entity extraction → co-occurrence graph → community detection → contact scoring.
+Entity extraction → co-occurrence graph → community detection → Local Search-style recommendation.
+
+The contact recommendation follows the Microsoft GraphRAG Local Search pattern:
+1. Entity Extraction — embedding match question → seed entities
+2. Build Candidate Context — expand from seeds: text units, community reports, neighbor entities, relations
+3. Rank & Filter — score by entity overlap, truncate to token budget
+4. Generate Response — structured entity-centric prompt → LLM recommendation
+
+Falls back to hardcoded three-tier scoring if the LLM call fails.
 All graph data stored in SQLite via database.py.
 """
 
@@ -256,7 +264,289 @@ Output ONLY valid JSON: {"label": "domain name", "summary": "one sentence summar
         return None, None
 
 
-# ── Contact recommendation ──
+# ── Contact recommendation (LLM-based, Local Search style) ──
+
+def recommend_contacts_llm(question, user_name, knowledge_entries=None):
+    """Local Search-style contact recommendation (Microsoft GraphRAG pattern).
+
+    Four-stage pipeline:
+    1. Entity Extraction — embedding match question → seed entities
+    2. Build Candidate Context — expand from seed entities to text units,
+       community reports, related entities, and relationships
+    3. Rank & Filter — score by relevance, truncate to token budget
+    4. Generate Response — structured prompt → LLM recommendation
+
+    Returns list of {name, user_id, role, score, reason, evidence} dicts.
+    Falls back to hardcoded scoring on LLM failure.
+    """
+    team = db.get_users()
+
+    # ═══════════════════════════════════════════════════════════════
+    # Stage 1: Entity Extraction — find seed entities from question
+    # ═══════════════════════════════════════════════════════════════
+
+    # 1a. Vector-retrieve relevant knowledge entries
+    #     retrieve() returns [(kid, content, embedding_blob, source_type, created_at, submitter_name), ...]
+    from rag_engine import retrieve as vector_retrieve
+    retrieved = vector_retrieve(question, top_k=10, threshold=0.2)
+
+    # 1b. Collect entities from retrieved entries
+    seed_entity_set = {}  # entity_name → set of knowledge_ids (for scoring)
+    if retrieved:
+        for entry in retrieved:
+            eid = entry[0]
+            entities = db.get_entities_for_knowledge(eid)
+            for ent_id, ename, etype, sub_id in entities:
+                if ename not in seed_entity_set:
+                    seed_entity_set[ename] = set()
+                seed_entity_set[ename].add(eid)
+
+    # 1c. If caller provided knowledge entries (from vector search in answer pipeline),
+    #     entries are [(id, content, source, submitter_name), ...]
+    if knowledge_entries:
+        for ke in knowledge_entries:
+            eid = ke[0] if isinstance(ke, (list, tuple)) else ke.get("id", 0)
+            entities = db.get_entities_for_knowledge(eid)
+            for ent_id, ename, etype, sub_id in entities:
+                if ename not in seed_entity_set:
+                    seed_entity_set[ename] = set()
+                seed_entity_set[ename].add(eid)
+
+    # Fallback: if no entities found via embedding, return empty
+    if not seed_entity_set:
+        return []
+
+    seed_entities = list(seed_entity_set.keys())
+
+    # ═══════════════════════════════════════════════════════════════
+    # Stage 2: Build Candidate Context — expand from seed entities
+    # ═══════════════════════════════════════════════════════════════
+
+    # 2a. Candidate Text Units — knowledge entries containing seed entities
+    candidate_text_units = {}  # knowledge_id → {content, submitter, entity_count, entities}
+    seen_neighbor_entities = set(seed_entities)
+    candidate_relations = []   # (entity_a, entity_b, weight)
+    candidate_communities = {} # community_label → {summary, entity_names, contributors, matched_entities}
+
+    for ename in seed_entities:
+        # Text units for this seed entity
+        kn_entries = db.get_knowledge_by_entity(ename)
+        for kid, content, sname in kn_entries:
+            if kid not in candidate_text_units:
+                candidate_text_units[kid] = {
+                    "content": content,
+                    "submitter": sname,
+                    "entity_count": 0,
+                    "entities": set(),
+                }
+            candidate_text_units[kid]["entity_count"] += 1
+            candidate_text_units[kid]["entities"].add(ename)
+
+        # Related entities (1-hop neighbors)
+        neighbors = db.get_neighbor_entities(ename)
+        for neighbor_name, weight in neighbors:
+            if neighbor_name not in seen_neighbor_entities:
+                seen_neighbor_entities.add(neighbor_name)
+                # Get text units for neighbor too
+                n_entries = db.get_knowledge_by_entity(neighbor_name)
+                for kid, content, sname in n_entries[:3]:  # cap per neighbor
+                    if kid not in candidate_text_units:
+                        candidate_text_units[kid] = {
+                            "content": content,
+                            "submitter": sname,
+                            "entity_count": 0,
+                            "entities": set(),
+                        }
+                    candidate_text_units[kid]["entity_count"] += 1
+                    candidate_text_units[kid]["entities"].add(neighbor_name)
+            candidate_relations.append((ename, neighbor_name, weight))
+
+        # Communities containing this entity
+        comms = db.get_communities_for_entity(ename)
+        for comm in comms:
+            label = comm["label"]
+            if label not in candidate_communities:
+                candidate_communities[label] = {
+                    "summary": comm.get("summary", ""),
+                    "entity_names": comm.get("entity_names", []),
+                    "key_contributors": comm.get("key_contributors", []),
+                    "matched_entities": set(),
+                }
+            candidate_communities[label]["matched_entities"].add(ename)
+
+    # ═══════════════════════════════════════════════════════════════
+    # Stage 3: Rank & Filter — score, sort, truncate to token budget
+    # ═══════════════════════════════════════════════════════════════
+
+    # 3a. Score text units: more matched entities = more relevant
+    scored_text_units = sorted(
+        candidate_text_units.items(),
+        key=lambda x: (-x[1]["entity_count"], -len(x[1].get("entities", set()))),
+    )
+
+    # 3b. Score relations: by co-occurrence weight
+    candidate_relations = sorted(candidate_relations, key=lambda x: -x[2])
+
+    # 3c. Score communities: by number of matched seed entities
+    scored_communities = sorted(
+        candidate_communities.items(),
+        key=lambda x: -len(x[1]["matched_entities"]),
+    )
+
+    # 3d. Truncate to token budget (~8000 tokens for context data)
+    MAX_TEXT_UNITS = 15
+    MAX_RELATIONS = 12
+    MAX_COMMUNITIES = 8
+
+    # ── Build prompt sections ──
+
+    # Team members (excluding asker)
+    members_lines = []
+    for uid, uname, role in team:
+        if uname == user_name:
+            continue
+        members_lines.append(f"- {uname} ({role})")
+    members_block = "\n".join(members_lines) if members_lines else "(none)"
+
+    # Text Units (knowledge entries, ranked)
+    tu_lines = []
+    for kid, info in scored_text_units[:MAX_TEXT_UNITS]:
+        entities_str = ", ".join(sorted(info["entities"])[:6])
+        tu_lines.append(
+            f"[#{kid}] by {info['submitter']} | entities: {entities_str}\n"
+            f"  {info['content'][:250]}"
+        )
+    text_units_block = "\n".join(tu_lines) if tu_lines else "(none)"
+
+    # Relationships (entity co-occurrence)
+    rel_lines = []
+    for ea, eb, weight in candidate_relations[:MAX_RELATIONS]:
+        rel_lines.append(f"- {ea} ↔ {eb} (共现 {weight} 次)")
+    relations_block = "\n".join(rel_lines) if rel_lines else "(none)"
+
+    # Communities
+    comm_lines = []
+    for label, info in scored_communities[:MAX_COMMUNITIES]:
+        matched = ", ".join(sorted(info["matched_entities"])[:5])
+        contribs = info["key_contributors"]
+        contrib_names = [c.get("name", "") for c in contribs] if isinstance(contribs, list) else []
+        comm_lines.append(
+            f"- 「{label}」: {info['summary']}\n"
+            f"  匹配实体: {matched}\n"
+            f"  核心贡献者: {', '.join(contrib_names[:5])}"
+        )
+    communities_block = "\n".join(comm_lines) if comm_lines else "(none)"
+
+    # Seed entities (for LLM reference)
+    seed_block = ", ".join(seed_entities[:20])
+
+    # ═══════════════════════════════════════════════════════════════
+    # Stage 4: Generate Response — structured prompt → LLM
+    # ═══════════════════════════════════════════════════════════════
+
+    system = f"""You are a contact recommendation expert. Your task is to analyze knowledge graph data retrieved via Local Search (entity-centric expansion) and recommend the most relevant team members to answer a question.
+
+## Context Structure
+You receive data organized around entities extracted from the question:
+- **Text Units**: Knowledge entries that contain matched entities or their graph neighbors, ranked by entity overlap score
+- **Relations**: Entity co-occurrence edges with weights indicating association strength
+- **Communities**: Expertise clusters that contain matched entities, with key contributors identified
+
+## Rules
+1. NEVER recommend the person asking the question ("asker")
+2. Rank by relevance — most qualified first
+3. Prefer recommendations supported by text unit evidence over role speculation
+4. For each recommendation, provide:
+   - name: exact person name from the team
+   - reason: specific, citing entities and knowledge connections
+   - evidence: direct quote from a text unit if available, otherwise a concrete entity/community connection
+5. If no one has truly relevant knowledge, return an empty list
+6. Output ONLY valid JSON
+
+## Output format
+{{"contacts": [{{"name": "...", "reason": "...", "evidence": "..."}}]}}"""
+
+    user_prompt = f"""## Question
+{question}
+
+## Asker (DO NOT recommend)
+{user_name}
+
+## Seed Entities (extracted from question)
+{seed_block}
+
+## Team Members
+{members_block}
+
+## Relevant Text Units (knowledge entries containing seed entities)
+{text_units_block}
+
+## Entity Relations (co-occurrence graph neighbors)
+{relations_block}
+
+## Expertise Communities (matched communities)
+{communities_block}
+
+Based on the above entity-centric context, recommend the most relevant people to answer: "{question}"
+
+Output JSON only:"""
+
+    try:
+        result = llm.chat(system, user_prompt, temperature=0.2)
+        result = result.strip()
+        if result.startswith("```"):
+            result = result.split("```")[1]
+            if result.startswith("json"):
+                result = result[4:]
+            result = result.split("```")[0].strip()
+        data = json.loads(result)
+        contacts = data.get("contacts", [])
+    except Exception:
+        # Fall back to hardcoded scoring on any LLM failure
+        return recommend_contacts(question, exclude_name=user_name)
+
+    # ── Enrich with user_id and role from DB ──
+    enriched = []
+    for c in contacts:
+        name = c.get("name", "")
+        if not name or name == user_name:
+            continue
+        user = db.get_user_by_name(name)
+        if not user:
+            continue
+        enriched.append({
+            "name": name,
+            "user_id": user[0],
+            "role": user[2],
+            "score": 0,  # LLM ordering is the score
+            "reason": c.get("reason", ""),
+            "evidence": c.get("evidence", ""),
+        })
+
+    return enriched
+
+    # ── Enrich with user_id and role from DB ──
+    enriched = []
+    for c in contacts:
+        name = c.get("name", "")
+        if not name or name == user_name:
+            continue
+        user = db.get_user_by_name(name)
+        if not user:
+            continue
+        enriched.append({
+            "name": name,
+            "user_id": user[0],
+            "role": user[2],
+            "score": 0,  # LLM ordering is the score
+            "reason": c.get("reason", ""),
+            "evidence": c.get("evidence", ""),
+        })
+
+    return enriched
+
+
+# ── Contact recommendation (hardcoded scoring, kept as fallback) ──
 
 def recommend_contacts(question, top_k=5, exclude_name=None):
     """Core: recommend contacts based on knowledge graph evidence.
@@ -343,10 +633,10 @@ def recommend_contacts(question, top_k=5, exclude_name=None):
 def graph_answer_question(question, user_name):
     """Full GraphRAG answer pipeline:
     1. Vector retrieve (same as original)
-    2. If found: LLM answer + graph-based contact suggestions
-    3. If not found: recommend contacts from graph, no LLM guessing
+    2. If found: LLM answer + LLM-based graph contact suggestions
+    3. If not found: LLM-based graph contact recommendation
+    4. Falls back to hardcoded scoring if LLM fails
     """
-    # Reuse original vector retrieval
     from rag_engine import retrieve, cosine_similarity
     import llm_client as llm
 
@@ -357,9 +647,12 @@ def graph_answer_question(question, user_name):
         team = db.get_users()
         result = llm.answer_query(question, user_name, formatted, team_members=team)
 
-        # Replace contacts with graph-based recommendations (exclude asker)
-        graph_contacts = recommend_contacts(question, exclude_name=user_name)
-        # Merge: keep LLM contacts that overlap with graph, prefer graph evidence
+        # LLM-based graph recommendation (primary)
+        graph_contacts = recommend_contacts_llm(
+            question, user_name,
+            knowledge_entries=[(f[0], f[1], None, f[3]) for f in formatted]
+        )
+        # Merge LLM answer_query contacts with graph contacts
         llm_contacts = result.get("suggested_contacts", [])
         merged_contacts = _merge_contacts(llm_contacts, graph_contacts)
 
@@ -372,8 +665,8 @@ def graph_answer_question(question, user_name):
             "suggested_contacts": merged_contacts,
         }
 
-    # No knowledge found → pure graph recommendation (exclude asker)
-    graph_contacts = recommend_contacts(question, exclude_name=user_name)
+    # No knowledge found → LLM-based graph recommendation
+    graph_contacts = recommend_contacts_llm(question, user_name)
     if graph_contacts:
         contact_list = ", ".join(c["name"] for c in graph_contacts)
         return {
@@ -385,7 +678,7 @@ def graph_answer_question(question, user_name):
             "suggested_contacts": graph_contacts,
         }
 
-    # Fallback: use LLM suggestion (original behavior)
+    # Fallback: use LLM role-based suggestion (original behavior)
     team = db.get_users()
     try:
         llm_result = llm.suggest_contacts_for_missing_knowledge(question, user_name, team)

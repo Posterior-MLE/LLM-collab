@@ -10,8 +10,9 @@ import {
   listKnowledge, getGraphStats, buildGraph, getConfig, setConfig,
   simGroup, simPrivate, simAgentReport, simAgentExecute, simAgentStatus,
   listUsers, getCharacters,
+  llmRoute, confirmRoutes,
 } from "../api";
-import type { Contact, SimResponse, AgentReport, AgentStatus } from "../types";
+import type { Contact, SimResponse, AgentReport, AgentStatus, RouteResult } from "../types";
 import { escapeHtml } from "./ProjectSelect";
 
 let chatView: ChatView;
@@ -22,6 +23,7 @@ let thinkingEl: HTMLElement;
 let currentConvType = "group";
 let onContactClick: ((contact: Contact) => void) | null = null;
 const _abortedAgents: Set<string> = new Set();
+const _clickedContacts: Set<string> = new Set();
 
 export function renderChatScreen(): HTMLElement {
   const el = document.createElement("div");
@@ -41,6 +43,7 @@ export function renderChatScreen(): HTMLElement {
   onContactClick = async (contact: Contact) => {
     const project = state.project!.name;
     const uid = state.adminUserId!;
+    _clickedContacts.add(contact.name);
     try {
       const { users } = await listUsers(project);
       const target = users.find(u => u.name === contact.name);
@@ -115,7 +118,7 @@ async function loadConversation(): Promise<void> {
     headerEl.textContent = title;
 
     chatView.clear();
-    chatView.loadMessages(conv.messages, state.adminUserId!, onContactClick || undefined);
+    chatView.loadMessages(conv.messages, state.adminUserId!, onContactClick || undefined, (name) => _clickedContacts.has(name));
   } catch (e) {
     console.error("Load conversation failed:", e);
   }
@@ -178,6 +181,8 @@ async function onCommand(text: string): Promise<void> {
     case "/rag_mode": cmdRagMode(args); break;
     case "/graph": cmdGraph(); break;
     case "/build_graph": cmdBuildGraph(); break;
+    case "/send": args ? cmdSend(args) : saveAndShow("用法: /send <消息内容>"); break;
+    case "/confirm": args ? cmdConfirm(args) : saveAndShow("用法: /confirm <route_id1> [route_id2 ...]"); break;
     case "/inbox": cmdInbox(); break;
     case "/kb": cmdKb(); break;
     case "/users":
@@ -187,14 +192,16 @@ async function onCommand(text: string): Promise<void> {
   }
 }
 
-function saveAndShow(text: string): void {
+function saveAndShow(text: string, saveToDb = true): Promise<void> {
   const convId = state.currentConvId;
   const uid = state.adminUserId;
   const project = state.project?.name;
-  if (convId && uid && project) {
-    sendMessage(convId, uid, `[SYS] ${text}`, project).catch(() => {});
+  let promise = Promise.resolve();
+  if (saveToDb && convId && uid && project) {
+    promise = sendMessage(convId, uid, `[SYS] ${text}`, project).then(() => {}).catch(() => {});
   }
   chatView.addSystemMessage(text);
+  return promise;
 }
 
 // ── Group simulation ──
@@ -665,7 +672,7 @@ async function cmdAsk(question: string): Promise<void> {
       saveAndShow(result.message || "未找到相关知识。");
       const contacts = result.suggested_contacts || [];
       if (contacts.length > 0) {
-        saveAndShow("基于知识图谱的推荐联系人:");
+        await saveAndShow("基于知识图谱的推荐联系人:");
         showContactsInline(contacts);
       } else {
         saveAndShow("正在分析谁可能了解此信息...");
@@ -677,7 +684,7 @@ async function cmdAsk(question: string): Promise<void> {
           saveAndShow(llmResult.suggestion || "");
           const llmContacts = llmResult.suggested_contacts || [];
           if (llmContacts.length > 0) {
-            saveAndShow("基于角色分析的推荐联系人（仅供参考）:");
+            await saveAndShow("基于角色分析的推荐联系人（仅供参考）:");
             showContactsInline(llmContacts);
           } else {
             saveAndShow("未找到相关联系人。");
@@ -705,7 +712,7 @@ function showContactsInline(contacts: Contact[]): void {
       const json = JSON.stringify(c);
       sendMessage(convId, uid, `[CONTACT] ${json}`, project).catch(() => {});
     }
-    chatView.addContactBubble(c, onContactClick || undefined);
+    chatView.addContactBubble(c, onContactClick || undefined, _clickedContacts.has(c.name));
   }
 }
 
@@ -820,6 +827,56 @@ async function cmdInbox(): Promise<void> {
   }
 }
 
+async function cmdSend(content: string): Promise<void> {
+  const project = state.project!.name;
+  const uname = state.adminUserName!;
+
+  showThinking("LLM路由器");
+  inputBar.disable();
+  try {
+    const result: RouteResult = await llmRoute(uname, content, project);
+    hideThinking();
+
+    let report = `[路由分析] 意图: ${result.intent}`;
+    if (result.knowledge_update) {
+      report += `\n知识提取: ${(result.knowledge_update as string).slice(0, 100)}`;
+    }
+    if (result.routes && result.routes.length > 0) {
+      report += `\n已生成 ${result.routes.length} 条路由:`;
+      for (const r of result.routes) {
+        report += `\n  #${r.route_id} → ${r.recipient}: ${r.summary.slice(0, 80)}`;
+      }
+      if (result.summary_differs) {
+        report += `\n输入 /confirm <id> [id...] 确认路由并投递。`;
+      }
+    } else {
+      report += `\n未生成路由（消息可能不特定指向某人）。`;
+    }
+    saveAndShow(report);
+  } catch (e) {
+    hideThinking();
+    saveAndShow(`[ERROR] 路由失败: ${e}`);
+  }
+  inputBar.enable();
+  inputBar.focus();
+}
+
+async function cmdConfirm(idsStr: string): Promise<void> {
+  const project = state.project!.name;
+  const uname = state.adminUserName!;
+  const ids = idsStr.split(/\s+/).map(Number).filter(n => !isNaN(n));
+  if (!ids.length) {
+    saveAndShow("用法: /confirm <route_id1> [route_id2 ...]");
+    return;
+  }
+  try {
+    const result = await confirmRoutes(uname, ids, project);
+    saveAndShow(`已确认 ${result.confirmed} 条路由，消息已投递至对应联系人的私聊。`);
+  } catch (e) {
+    saveAndShow(`[ERROR] 确认路由失败: ${e}`);
+  }
+}
+
 async function cmdKb(): Promise<void> {
   const project = state.project!.name;
   try {
@@ -854,7 +911,9 @@ async function cmdUsers(): Promise<void> {
 function cmdHelp(): void {
   saveAndShow(
     "可用命令:\n" +
-    "  /ask <问题>     RAG查询知识库\n" +
+    "  /send <消息>     LLM分析意图并路由消息至对应联系人\n" +
+    "  /confirm <ids>   确认路由并投递至私聊\n" +
+    "  /ask <问题>      RAG查询知识库\n" +
     "  /commit <内容>   提交知识到知识库\n" +
     "  /sync           同步当前对话至知识库\n" +
     "  /rag_mode [mode] 查看/切换RAG模式 (vector|graph)\n" +

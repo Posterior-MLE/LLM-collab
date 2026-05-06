@@ -310,7 +310,7 @@ def batch_judge_knowledge_value(messages, project_name=None, batch_size=15):
 
 {project_hint}
 
-核心原则：这条消息对项目成员以后回顾时有参考价值吗？宽松判断，宁多勿少。
+核心原则：这条消息对项目成员以后回顾时有参考价值吗？判断标准可以宽松一点。
 
 值得存储（输出 YES）：
 - 实验数据、指标、测试结果、性能数据
@@ -329,6 +329,7 @@ def batch_judge_knowledge_value(messages, project_name=None, batch_size=15):
 - 命令语法（如 /ask、/sync 等指令）
 - 仅表示同意（如"好的""收到""OK"）
 - 与前面消息完全重复的冗余信息
+- 其他你觉得与本项目根本无关的内容
 
 输出 ONLY 一个 JSON 数组，每条消息对应一个对象：
 [{{"index": 1, "verdict": "YES"}}, {{"index": 2, "verdict": "NO"}}, ...]

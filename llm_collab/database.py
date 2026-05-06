@@ -719,6 +719,25 @@ def get_submitters_for_entity(entity_name):
     return rows
 
 
+def get_knowledge_by_entity(entity_name):
+    """Return knowledge entries tagged with a specific entity.
+    Returns list of (knowledge_id, content, submitter_name)."""
+    conn = get_conn()
+    c = conn.cursor()
+    c.execute(
+        """SELECT k.id, k.content, u.name
+           FROM knowledge_entries k
+           JOIN knowledge_entities ke ON k.id = ke.knowledge_id
+           JOIN users u ON ke.submitter_id = u.id
+           WHERE ke.entity_name = ?
+           ORDER BY k.created_at DESC""",
+        (entity_name,),
+    )
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
 def get_entity_count():
     conn = get_conn()
     c = conn.cursor()
